@@ -3,8 +3,6 @@
 !requirements.txt
 !app
 !app/*.py
-!web
-!web/*
 !scripts
 !scripts/*
 **/__pycache__

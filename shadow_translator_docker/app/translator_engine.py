@@ -1,6 +1,5 @@
-"""Local Ollama and optional offline NLLB translation adapters."""
+"""Local Ollama Qwen translation adapter."""
 from abc import ABC, abstractmethod
-from importlib.util import find_spec
 import json
 import os
 from http.client import HTTPConnection
@@ -8,9 +7,10 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import unicodedata
 from urllib.parse import urlsplit
 
-from .config import OLLAMA_ENGINE, VARIANTS
+from .config import VARIANTS
 from .languages import DEFAULT_PAIR, language_name
 
 def translation_prompt(source, target):
@@ -32,12 +32,6 @@ def chunks(text, maximum=3500):
             yield part
     if text.strip():
         yield text.strip()
-
-
-def chinese_variant(text):
-    traditional = set("體學國這個會說話門們對為裡臺時請謝讓麼還過開關後聲聽與電影龍萬語")
-    simplified = set("体学国这个会说话门们对为里台时请谢让么还过开关后声听与电影龙万语") - traditional
-    return "zh-TW" if sum(char in traditional - simplified for char in text) > sum(char in simplified for char in text) else "zh-CN"
 
 
 def process_flags():
@@ -81,7 +75,8 @@ class Translator(ABC):
                         raise RuntimeError(f"Translation failed: {error}") from error
                     wait = (10, 30)[attempt] if limited else 2 ** attempt
                     reason = "Provider rate limit" if limited else "Translation request failed"
-                    self.log(f"{reason}. Retrying in {wait}s ({attempt + 1}/2).")
+                    detail = " ".join(str(error).split())[:240] or type(error).__name__
+                    self.log(f"{reason}. Retrying in {wait}s ({attempt + 1}/2). Cause: {detail}")
                     self.delay(wait)
                 else:
                     results.append(result.strip())
@@ -108,16 +103,26 @@ def ollama_request(path, payload=None):
         connection.close()
 
 
+def is_local_qwen(name):
+    tag = name.rsplit("/", 1)[-1].casefold()
+    return bool(re.match(r"qwen(?:\d|[:.-]|$)", tag)) and not tag.endswith((":cloud", "-cloud"))
+
+
 def installed_models():
     data = ollama_request("/api/tags")
-    names = [item["name"] for item in data.get("models", [])]
-    return sorted(name for name in names if not name.casefold().endswith((":cloud", "-cloud")))
+    return {
+        item["name"]: item.get("details", {}).get("parameter_size", "")
+        for item in data.get("models", [])
+        if is_local_qwen(item["name"])
+    }
 
 
 def resolve_model(model, installed):
     model = model.strip()
+    installed = {name: installed[name] if isinstance(installed, dict) else ""
+                 for name in installed if is_local_qwen(name)}
     if not installed:
-        raise ValueError("No local Ollama models are installed yet. Wait for the initial pull or install a model.")
+        raise ValueError("No local Qwen models are installed yet. Wait for the initial pull or install a Qwen model.")
     if model:
         if model in installed:
             return model
@@ -130,6 +135,8 @@ def resolve_model(model, installed):
         family = next((priority for prefix, priority in (("qwen4", 4), ("qwen3.8", 3), ("qwen3", 2), ("qwen2.5", 1))
                        if re.match(re.escape(prefix) + r"(?=[:.-]|$)", tag)), 0)
         size = re.search(r"(?:[:_-])(\d+(?:\.\d+)?)b(?:[-_]|$)", tag)
+        if not size and isinstance(installed, dict):
+            size = re.match(r"(\d+(?:\.\d+)?)\s*b", installed[name], re.I)
         return family, float(size[1]) if size else 0, tag
 
     return max(installed, key=rank)
@@ -137,99 +144,92 @@ def resolve_model(model, installed):
 
 def strip_thinking(text):
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.I | re.S)
-    return re.split(r"<think>", text, maxsplit=1, flags=re.I)[0].strip()
+    visible = re.split(r"<think>", text, maxsplit=1, flags=re.I)[0]
+    return re.sub(r"(?<!\w)/no_(?:think|translations?)\b", "", visible, flags=re.I).strip()
+
+
+def subtitle_warnings(source, target, target_language):
+    warnings = []
+    if target_language == "km" and any(char.isalpha() for char in source):
+        if any(char.isalpha() for char in target) and not any("\u1780" <= char <= "\u17a2" for char in target):
+            warnings.append("translation contains no Khmer letters")
+        if re.search(r"[\u3400-\u9fff]", target):
+            warnings.append("translation contains untranslated Chinese characters")
+        if re.search(r"[\u0e00-\u0eff]", target):
+            warnings.append("translation contains Thai or Lao characters")
+    if target_language == "km" and re.search(r"[\u3400-\u9fff]", source):
+        if len(target) > max(24, 6 * len(source)):
+            warnings.append(f"translation is unusually long ({len(target)} vs {len(source)} characters)")
+    if re.search(r"(.{6,80}?)(?:\s*\1){2}", target, re.DOTALL):
+        warnings.append("possible repeated phrase")
+    return warnings
+
 
 
 class OllamaTranslator(Translator):
     def __init__(self, model, *, variant=VARIANTS[0], source=DEFAULT_PAIR[0], target=DEFAULT_PAIR[1], **kwargs):
         super().__init__(**kwargs)
         self.model = model
+        self.target = target
+        self.context = ((), ())
         self.prompt = translation_prompt(source, target)
+        if target == "km":
+            self.prompt += (
+                " Use standard written Khmer spelling and natural Cambodian dialogue. "
+                "Translate meaning directly and transliterate names into Khmer. "
+                "Avoid invented words, unrelated details, and mixed Chinese or English text."
+            )
         if source == "zh" and variant != VARIANTS[0]:
             self.prompt += f" The source dialogue uses {variant}."
 
+    def translate_cue(self, text, before=(), after=()):
+        self.context = before, after
+        try:
+            return self.translate(text)
+        finally:
+            self.context = ((), ())
+
     def request(self, text):
+        return self.request_subtitle(text)
+
+    def request_subtitle(self, text, *, concise=False):
+        prompt = self.prompt
+        if concise:
+            prompt += " Give one short subtitle line. Preserve only the spoken meaning. Never repeat or explain it."
+        limit = min(384, max(40, len(text) * 6))
+        if concise:
+            limit = min(160, max(28, len(text) * 4))
+        before, after = self.context
+        content = text
+        if before or after:
+            prompt += " Translate only the current cue. Read the surrounding cues for context and never include them in the output."
+            content = json.dumps({"previous_cues": [line[-200:] for line in before],
+                                  "current_cue": text,
+                                  "next_cues": [line[:200] for line in after]}, ensure_ascii=False)
         response = ollama_request("/api/chat", {
             "model": self.model, "stream": False, "think": False,
-            "options": {"temperature": 0.2, "repeat_penalty": 1.15, "num_predict": 512},
-            "messages": [{"role": "system", "content": self.prompt}, {"role": "user", "content": text}],
+            "options": {"temperature": 0.1, "repeat_penalty": 1.2, "num_predict": limit},
+            "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": content}],
         })
-        return strip_thinking(response["message"]["content"])
+        return unicodedata.normalize("NFC", strip_thinking(response["message"]["content"]))
 
-NLLB_MODEL = "facebook/nllb-200-distilled-600M"
-NLLB_LANGUAGES = {
-    "zh": "zho_Hans", "en": "eng_Latn", "km": "khm_Khmr", "th": "tha_Thai",
-    "vi": "vie_Latn", "ja": "jpn_Jpan", "ko": "kor_Hang", "fr": "fra_Latn", "es": "spa_Latn",
-}
-
-
-def offline_cache_status():
-    missing = [package for package in ("torch", "transformers", "huggingface_hub") if find_spec(package) is None]
-    if missing:
-        return f"Offline NLLB missing dependencies: {', '.join(missing)}."
-    from huggingface_hub import try_to_load_from_cache
-
-    def cached(filename):
-        return isinstance(try_to_load_from_cache(NLLB_MODEL, filename), str)
-
-    if (cached("config.json") and cached("tokenizer.json")
-            and (cached("model.safetensors") or cached("pytorch_model.bin"))):
-        return "Offline NLLB ready · dependencies and cached model files found."
-    return "Offline NLLB model cache missing or incomplete. See the README for setup."
-
-
-class OfflineTranslator(Translator):
-    def __init__(self, variant, *, source, target, **kwargs):
-        super().__init__(**kwargs)
-        if source == "auto":
-            raise ValueError("Offline NLLB needs a source language. Choose Chinese or another language in the workspace.")
-        self.source, self.target, self.variant = source, target, variant
-        try:
-            import torch
-            from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-        except ImportError as error:
-            raise RuntimeError("Offline NLLB dependencies are missing. See the Offline translation setup in the README.") from error
-        self.torch = torch
-        self.log("Loading NLLB from the local model cache.")
+    def translate(self, text, maximum=3500):
+        first = super().translate(text, maximum)
+        warnings = subtitle_warnings(text, first, self.target)
+        if not warnings:
+            return first
         self.checkpoint()
         try:
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                NLLB_MODEL, src_lang=NLLB_LANGUAGES[source], local_files_only=True,
-            )
-            self.model = AutoModelForSeq2SeqLM.from_pretrained(NLLB_MODEL, local_files_only=True).eval()
-        except OSError as error:
-            raise RuntimeError("Offline NLLB could not load its cached model. See the Offline translation setup in the README.") from error
-        self.target_id = self.tokenizer.convert_tokens_to_ids(NLLB_LANGUAGES[target])
-        if self.target_id == self.tokenizer.unk_token_id:
-            raise RuntimeError("The cached NLLB tokenizer does not support the selected target language.")
+            revised = self.request_subtitle(text, concise=True)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return first
         self.checkpoint()
-
-    def request(self, text):
-        if self.source == "zh":
-            variant = {VARIANTS[1]: "zh-CN", VARIANTS[2]: "zh-TW"}.get(self.variant) or chinese_variant(text)
-            self.tokenizer.src_lang = "zho_Hant" if variant == "zh-TW" else "zho_Hans"
-        encoded = self.tokenizer(text, return_tensors="pt")
-        with self.torch.inference_mode():
-            result = self.model.generate(
-                **encoded, forced_bos_token_id=self.target_id, max_new_tokens=min(192, max(32, len(text) * 4)),
-                no_repeat_ngram_size=3, repetition_penalty=1.15,
-            )
-        return self.tokenizer.decode(result[0], skip_special_tokens=True)
-
-    def translate(self, text, maximum=240):
-        results = []
-        for part in chunks(text, maximum):
-            self.checkpoint()
-            translated = self.request(part).strip()
-            if not translated:
-                raise RuntimeError("Offline NLLB returned an empty translation.")
-            results.append(translated)
-        self.checkpoint()
-        return "\n".join(results)
+        if revised and len(subtitle_warnings(text, revised, self.target)) < len(warnings):
+            return revised
+        return first
 
 
 def create_translator(settings, checkpoint, log):
-    options = {"checkpoint": checkpoint, "log": log, "source": settings.source_language, "target": settings.target_language}
-    if settings.engine == OLLAMA_ENGINE:
-        return OllamaTranslator(settings.llm_model, variant=settings.variant, **options)
-    return OfflineTranslator(settings.variant, **options)
+    return OllamaTranslator(settings.llm_model, variant=settings.variant,
+                            source=settings.source_language, target=settings.target_language,
+                            checkpoint=checkpoint, log=log)

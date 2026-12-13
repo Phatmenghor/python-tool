@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .config import Config, OUTPUT_FOLDER, SUPPORTED, VARIANTS, output_base, scan_inputs
+from .config import Config, OUTPUT_FOLDER, SUPPORTED, VARIANTS, VIDEO, output_base, scan_inputs
 from .languages import LANGUAGES
 from .media_pipeline import Whisper
 from .srt_utils import load_project, project_path, save_project
@@ -27,6 +27,7 @@ from .widgets.job_monitor import JobMonitor
 from .widgets.progress import SmoothProgress, format_elapsed, step_index
 from .widgets.selection import SelectionHeader, VideoCheckDelegate
 from .widgets.selector import ActionSelector, ReadableSelector
+from .docker_worker import DOCKER_PROJECT, docker_model_label, reviewed_override
 from .widgets.settings_dialog import SettingsDialog, combo
 from .widgets.subtitle_editor import SubtitleEditor
 from .workers import FileWorker, ScanWorker
@@ -56,13 +57,20 @@ class Job:
     base: Path | None = None
     review: Path | None = None
     error: str = ""
+    review_summary: str = ""
+    exported_video: Path | None = None
     edits: list | None = None
+    retranslate: bool = False
     pair: tuple[str, str] | None = None
     detail: str = ""
     waiting: bool = False
     paused: bool = False
+    cancelling: bool = False
     elapsed: float = 0.0
     last_step: int | None = None
+    logged_activity: tuple = ("", -1)
+    cues_done: int = 0
+    cues_total: int = 0
     steps: set = field(default_factory=set)
     notes: deque = field(default_factory=lambda: deque(maxlen=400))
 
@@ -87,7 +95,7 @@ class MainWindow(QMainWindow):
         self.paused = False
         self.closing = False
         self.whisper = Whisper()
-        self.can_render = bool(shutil.which("ffmpeg"))
+        self.can_render = bool(DOCKER_PROJECT or shutil.which("ffmpeg"))
         self.setWindowTitle("Shadow Translator")
         self.resize(1310, 820)
         self.setMinimumSize(960, 620)
@@ -109,6 +117,10 @@ class MainWindow(QMainWindow):
         headline.addWidget(name)
         headline.addStretch()
         headline.addWidget(muted("Video exports ready" if self.can_render else "Subtitle mode · FFmpeg needed for video exports"))
+        if DOCKER_PROJECT:
+            self.docker_model_status = muted(docker_model_label(self.settings.llm_model))
+            self.docker_model_status.setWordWrap(True)
+            headline.addWidget(self.docker_model_status)
         self.settings_button = button("Settings && Subtitle Style", self.edit_settings)
         headline.addWidget(self.settings_button)
         outer.addLayout(headline)
@@ -124,6 +136,10 @@ class MainWindow(QMainWindow):
                         button("Clear Completed", lambda: self.remove_keys(k for k, j in self.jobs.items() if j.state == "Completed")),
                         button("Clear All", lambda: self.remove_keys(tuple(self.jobs)))):
             toolbar.addWidget(control)
+        if DOCKER_PROJECT:
+            self.retranslate_button = button("Retranslate Selected", self.retranslate_selected)
+            self.retranslate_button.setToolTip("Generate fresh translations for checked files using saved transcripts when available.")
+            toolbar.addWidget(self.retranslate_button)
         toolbar.addStretch()
         self.queue_count = muted()
         self.queue_count.setObjectName("queueSummary")
@@ -180,27 +196,35 @@ class MainWindow(QMainWindow):
         outer.addWidget(self.tabs, 1)
         actions = QHBoxLayout()
         self.start_button = button("Start Translation", self.start, True)
-        self.pause_button = button("Pause", self.toggle_pause)
+        self.pause_button = button("Pause All", self.toggle_pause)
         self.cancel_button = button("Cancel All", self.cancel_all)
-        for control in (self.start_button, self.pause_button, self.cancel_button,
-                        button("Retry Failed", lambda: self.start(failed_only=True))):
+        for control in (self.start_button, self.pause_button, self.cancel_button):
             actions.addWidget(control)
-        actions.addStretch()
+        if DOCKER_PROJECT:
+            actions.addWidget(button("Export MP4", self.export_selected_mp4))
+            actions.addWidget(button("Preview MP4", self.preview_selected_mp4))
         self.stage = muted("Ready")
         actions.addWidget(self.stage)
-        outer.addLayout(actions)
+        actions.addStretch()
+        actions.addWidget(button("Retry Failed", lambda: self.start(failed_only=True)))
         self.activity = ActivityLog(self)
+        actions.addWidget(button("Logs", self.open_activity_log))
+        outer.addLayout(actions)
         footer = QHBoxLayout()
-        footer.addWidget(button("Activity Log", self.activity.open_window))
         self.summary = muted()
         footer.addWidget(self.summary)
         self.overall = SmoothProgress()
         footer.addWidget(self.overall, 1)
-        self.last_log = muted()
-        self.last_log.setMaximumWidth(300)
-        footer.addWidget(self.last_log)
         outer.addLayout(footer)
         self.setCentralWidget(base)
+
+    def open_activity_log(self):
+        self.activity.open_window()
+        key = self.current_id
+        if key is None and self.batch:
+            key = next(reversed(self.batch))
+        if key in self.jobs:
+            self.activity.show_job(self.jobs[key])
 
     def input_panel(self):
         panel = QGroupBox("Input && Output")
@@ -278,16 +302,21 @@ class MainWindow(QMainWindow):
         advanced.setContentsMargins(0, 0, 0, 0)
         advanced.addWidget(self.variant_label, 0, 0)
         advanced.addWidget(self.variant, 0, 1, 1, 2)
-        self.model_summary = muted(f"Whisper {self.settings.model}  ·  {self.settings.engine}")
+        self.model_summary = muted(f"Whisper {self.settings.model}  ·  " + (docker_model_label(self.settings.llm_model) if DOCKER_PROJECT else self.settings.engine))
         self.model_summary.setWordWrap(True)
         advanced.addWidget(self.model_summary, 1, 0, 1, 3)
         self.export_preset = ReadableSelector()
         self.export_preset.setAccessibleName("Export preset")
-        self.export_preset.addItems(["Subtitles Only", "Custom Exports"])
-        if self.can_render:
-            self.export_preset.addItems(["Subtitled Video", "Voiceover"])
         layout.addWidget(QLabel("Export"), 1, 0)
-        layout.addWidget(self.export_preset, 1, 1, 1, 2)
+        if DOCKER_PROJECT:
+            output_format = muted("One MP4 per video · One SRT for audio or subtitle input")
+            output_format.setWordWrap(True)
+            layout.addWidget(output_format, 1, 1, 1, 2)
+        else:
+            self.export_preset.addItems(["Subtitles Only", "Custom Exports"])
+            if self.can_render:
+                self.export_preset.addItems(["Subtitled Video", "Voiceover"])
+            layout.addWidget(self.export_preset, 1, 1, 1, 2)
         advanced_button = QToolButton()
         advanced_button.setText("Advanced Options")
         advanced_button.setCheckable(True)
@@ -302,14 +331,21 @@ class MainWindow(QMainWindow):
         ]
         for index, (key, title) in enumerate(options):
             checkbox = QCheckBox(title)
-            available = self.can_render or key not in {"hard", "soft", "dubbing"}
+            if DOCKER_PROJECT and key == "dubbing":
+                checkbox.setText("Translated voiceover (online)")
+                checkbox.setToolTip("Replace the original audio with narration in the selected target language. Requires internet.")
+                checkbox.setChecked(self.settings.docker_voiceover)
+                self.output_options[key] = checkbox
+                layout.addWidget(checkbox, 3, 0, 1, 4)
+                continue
+            available = not DOCKER_PROJECT and (self.can_render or key not in {"hard", "soft", "dubbing"})
             checkbox.setChecked(available and getattr(self.settings, key))
             checkbox.setVisible(available)
             checkbox.setEnabled(available)
             self.output_options[key] = checkbox
             advanced.addWidget(checkbox, 2 + index // 3, index % 3)
             checkbox.toggled.connect(self.sync_export_preset)
-        if not any(box.isChecked() for box in self.output_options.values()):
+        if not DOCKER_PROJECT and not any(box.isChecked() for box in self.output_options.values()):
             self.apply_export_preset("Subtitles Only")
         self.export_preset.currentTextChanged.connect(self.apply_export_preset)
         self.sync_export_preset()
@@ -350,7 +386,9 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self.settings, self)
         if dialog.exec():
             self.settings = dialog.settings
-            self.model_summary.setText(f"Whisper {self.settings.model}  ·  {self.settings.engine}")
+            if DOCKER_PROJECT:
+                self.docker_model_status.setText(docker_model_label(self.settings.llm_model))
+            self.model_summary.setText(f"Whisper {self.settings.model}  ·  " + (docker_model_label(self.settings.llm_model) if DOCKER_PROJECT else self.settings.engine))
             self.persist()
 
     def sync_settings(self):
@@ -366,6 +404,8 @@ class MainWindow(QMainWindow):
         self.settings.geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")
         for name, control in self.output_options.items():
             setattr(self.settings, name, control.isChecked())
+        if DOCKER_PROJECT:
+            self.settings.docker_voiceover = self.settings.dubbing
 
     def current_pair(self):
         return self.source_language.currentData(), self.target_language.currentData()
@@ -504,7 +544,14 @@ class MainWindow(QMainWindow):
         actions = ActionSelector("File Actions")
         actions.setAccessibleName(f"Actions for {job.source.name}")
         actions.add_command("Review Subtitles", lambda: self.open_review(key))
+        if DOCKER_PROJECT and job.source.suffix.lower() in VIDEO:
+            actions.add_command("Export MP4", lambda: self.export_saved_mp4(key))
+            actions.add_command("Retranslate This File", lambda: self.start(keys=[key], retranslate=True))
+            actions.add_command("Preview MP4", lambda: self.preview_saved_mp4(key))
         actions.add_command("Open Output Folder", lambda: self.open_job_output(key))
+        actions.add_command("Pause This File", lambda: self.set_file_paused(key, True))
+        actions.add_command("Resume This File", lambda: self.set_file_paused(key, False))
+        actions.add_command("Cancel This File", lambda: self.cancel_file(key))
         actions.add_command("Retry This File", lambda: self.start(keys=[key], failed_only=True))
         actions.add_command("Remove This File", lambda: self.remove_keys([key]))
         controls = QWidget()
@@ -530,29 +577,46 @@ class MainWindow(QMainWindow):
         duration = f"{int(job.duration) // 60}:{int(job.duration) % 60:02d}  ·  " if job.duration else ""
         self.table.item(row, 3).setText(f"{duration}{job.size / 1_048_576:.2f} MiB")
         stage = self.table.item(row, 4)
-        stage.setText("Paused" if job.paused else job.state)
+        stage.setText("Cancelling…" if job.cancelling else "Paused" if job.paused else job.state)
         stage.setForeground(QColor(STAGE_COLORS.get(job.state, "#edf0f7")))
-        stage.setToolTip(job.error or job.detail or job.state)
+        stage.setToolTip(job.error or job.review_summary or job.detail or job.state)
         progress = self.table.cellWidget(row, 5)
         progress.setValue(job.progress)
         active = key == self.current_id and job.state not in TERMINAL
-        progress.setFormat(f"%p%  ·  {format_elapsed(job.elapsed)}" if active else "%p%")
+        if active and job.state.startswith("Translating") and job.cues_total:
+            progress.setFormat(f"%p% job · {job.cues_done:,}/{job.cues_total:,} cues")
+        else:
+            progress.setFormat(f"%p%  ·  {format_elapsed(job.elapsed)}" if active else "%p%")
         controls = self.table.cellWidget(row, 6).findChild(ActionSelector)
         controls.set_command_enabled("Review Subtitles", key != self.current_id)
+        if DOCKER_PROJECT and job.source.suffix.lower() in VIDEO:
+            controls.set_command_enabled("Export MP4", key != self.current_id and job.state != "Queued")
+            controls.set_command_enabled("Retranslate This File", key != self.current_id and job.state in TERMINAL)
         controls.set_command_enabled("Remove This File", key != self.current_id)
         controls.set_command_enabled("Open Output Folder", job.base is not None)
         controls.set_command_enabled("Retry This File", job.state in {"Failed", "Cancelled"} and key != self.current_id)
+        can_pause = active and not job.cancelling and not self.paused
+        can_cancel = (active or job.state == "Queued") and not job.cancelling
+        controls.set_command_enabled("Pause This File", can_pause and not job.paused)
+        controls.set_command_enabled("Resume This File", can_pause and job.paused)
+        controls.set_command_enabled("Cancel This File", can_cancel)
         self.apply_queue_row_filter(row)
         if key in self.job_monitors:
-            self.job_monitors[key].refresh()
+            monitor = self.job_monitors[key]
+            monitor.set_job_controls(can_pause, can_cancel, key != self.current_id)
+            monitor.refresh()
 
     def open_monitor(self, key):
         dialog = self.job_monitors.get(key)
         if dialog is None:
             dialog = JobMonitor(self.jobs[key], self, retry=lambda: self.start([key], failed_only=True),
-                                settings=self.edit_settings)
+                                settings=self.edit_settings,
+                                pause=lambda: self.set_file_paused(key, not self.jobs[key].paused),
+                                cancel=lambda: self.cancel_file(key),
+                                remove=lambda: self.remove_keys([key]))
             self.job_monitors[key] = dialog
             dialog.finished.connect(lambda _: self.job_monitors.pop(key, None))
+            self.update_row(key)
         dialog.showNormal()
         dialog.raise_()
         dialog.activateWindow()
@@ -632,17 +696,20 @@ class MainWindow(QMainWindow):
             self.table.item(row, 1).setText(str(row + 1))
         self.update_footer()
 
-    def start(self, keys=None, failed_only=False, edited=None):
+    def retranslate_selected(self):
+        self.start(keys=self.checked_keys(), retranslate=True)
+
+    def start(self, keys=None, failed_only=False, edited=None, retranslate=False):
         if self.closing:
             return
         self.sync_settings()
-        if not any(control.isChecked() for control in self.output_options.values()):
+        if not DOCKER_PROJECT and not any(control.isChecked() for control in self.output_options.values()):
             self.log("Select at least one export before starting.")
             return
         if keys is None:
             keys = tuple(self.jobs) if failed_only else self.checked_keys()
         allowed = {"Failed", "Cancelled"} if failed_only else {"Ready", "Failed", "Cancelled"}
-        if edited is not None:
+        if edited is not None or retranslate or (DOCKER_PROJECT and not failed_only):
             allowed.add("Completed")
         pair = self.current_pair()
         selected = [key for key in keys if key != self.current_id and (
@@ -662,17 +729,29 @@ class MainWindow(QMainWindow):
             job_pair = job.pair if job.pair and (edited is not None or failed_only) else pair
             if edited is None and failed_only and job_pair[0] == "auto" and pair[0] != "auto":
                 job_pair = (pair[0], job_pair[1])
+            approved = None
+            if DOCKER_PROJECT and edited is None and not retranslate:
+                try:
+                    current_review, _ = self.saved_review_location(job)
+                except (OSError, ValueError):
+                    current_review = None
+                approved = reviewed_override(DOCKER_PROJECT, job.source, job_pair, current_review)
+                if approved:
+                    job_pair, approved_cues = approved
             snapshot = replace(self.settings, style=replace(self.settings.style),
                                source_language=job_pair[0], target_language=job_pair[1])
             if job.pair != job_pair:
                 job.edits = None
                 job.progress = 0
             job.pair = job_pair
+            job.retranslate = retranslate
             if edited is None and self.editor.job is job:
                 self.editor.populate(None, [])
             if edited is not None:
                 job.edits = edited
-            elif job.state == "Ready":
+            elif approved:
+                job.edits = approved_cues
+            elif job.state == "Ready" or retranslate:
                 job.edits = None
             elif job.progress >= 72 and job.edits is None and job.review and job.review.is_file():
                 try:
@@ -683,9 +762,18 @@ class MainWindow(QMainWindow):
             job.state, job.progress, job.error = "Queued", 0, ""
             job.detail, job.waiting, job.paused, job.elapsed = "", False, False, 0
             job.last_step = None
+            job.logged_activity = ("", -1)
+            job.cues_done, job.cues_total = 0, 0
+            job.cancelling = False
+            job.review_summary = ""
             job.steps.clear()
             job.notes.clear()
             job.notes.append("Queued")
+            self.log(f"{job.source.name} · Queued")
+            if approved:
+                message = f"Using {len(approved_cues):,} saved corrected subtitles"
+                job.notes.append(message)
+                self.log(f"{job.source.name} · {message}")
             self.pending.append((key, snapshot))
             self.batch[key] = ("Queued", 0)
             self.update_row(key)
@@ -708,6 +796,7 @@ class MainWindow(QMainWindow):
             self.current_id = key
             self.started = time.monotonic()
             self.worker = FileWorker(job.source, job.base, settings, job.edits, self.whisper, self)
+            self.worker.retranslate = job.retranslate
             self.worker.progress.connect(self.on_progress)
             self.worker.activity.connect(self.on_activity)
             self.worker.metadata.connect(self.metadata)
@@ -730,7 +819,11 @@ class MainWindow(QMainWindow):
     def record(self, key, state, percent, error=""):
         job = self.jobs[key]
         if job.state != state:
-            job.notes.append(f"{state} · {percent}%")
+            detail = f"{state} · {percent}%"
+            if error:
+                detail += f" · {error}"
+            job.notes.append(detail)
+            self.log(f"{job.source.name} · {detail}")
         step = step_index(state)
         if step is not None:
             job.last_step = step
@@ -738,9 +831,11 @@ class MainWindow(QMainWindow):
         if state in TERMINAL:
             if key == self.current_id:
                 self.refresh_elapsed()
-            job.paused, job.waiting = False, False
+            job.paused, job.waiting, job.cancelling = False, False, False
         job.state, job.progress, job.error = state, percent, error
         self.batch[key] = (state, percent)
+        if key == self.current_id:
+            self.activity.show_job(job)
         self.update_row(key)
         self.update_footer()
 
@@ -753,7 +848,16 @@ class MainWindow(QMainWindow):
             return
         job = self.jobs[self.current_id]
         job.detail = f"{label} · {min(done, total):,}/{total:,}" if total > 0 else label
+        if label == "Translating subtitle cues" and total > 0:
+            job.cues_done, job.cues_total = min(done, total), total
+            percent = 100 * job.cues_done / total
+            job.detail += f" translated ({percent:.1f}%)"
         job.waiting = total <= 0
+        milestone = min(done, total) * 10 // total if total > 0 else -1
+        if (label, milestone) != job.logged_activity:
+            job.logged_activity = (label, milestone)
+            self.log_job(job.detail)
+        self.activity.show_job(job)
         self.update_row(self.current_id)
 
     def refresh_elapsed(self):
@@ -761,19 +865,24 @@ class MainWindow(QMainWindow):
             job = self.jobs[self.current_id]
             if not job.paused and job.state not in TERMINAL:
                 job.elapsed = time.monotonic() - self.started
+            self.activity.show_job(job)
             self.update_row(self.current_id)
 
     def on_success(self, result):
         key = self.current_id
         job = self.jobs[key]
         job.review, job.edits = result.review, None
+        job.exported_video = next((path for path in result.files if path.suffix.lower() == ".mp4"), job.exported_video)
         if self.editor.job is job and not self.editor.dirty and job.review.is_file():
             try:
                 self.editor.populate(job, load_project(job.review, job.source))
             except (ValueError, OSError, TypeError) as error:
                 self.log(f"Could not refresh the subtitle review: {error}")
         self.record(key, "Completed", 100)
-        self.log_job(f"{len(result.files)} export(s) saved")
+        if len(result.files) == 1:
+            self.log_job(f"Saved {result.files[0].name}")
+        else:
+            self.log_job(f"{len(result.files)} export(s) saved")
 
     def on_failure(self, message):
         job = self.jobs[self.current_id]
@@ -795,34 +904,134 @@ class MainWindow(QMainWindow):
         self.schedule()
         self.finish_close()
 
+    def set_file_paused(self, key, paused):
+        if key != self.current_id or self.worker is None or (self.paused and not paused):
+            return
+        job = self.jobs[key]
+        if job.state in TERMINAL or job.cancelling or job.paused == paused:
+            return
+        if paused:
+            job.elapsed = time.monotonic() - self.started
+        else:
+            self.started = time.monotonic() - job.elapsed
+        job.paused = paused
+        self.worker.control.pause(paused)
+        self.log_job("Pause requested" if paused else "Resumed")
+        self.activity.show_job(job)
+        self.update_row(key)
+        self.update_footer()
+
     def toggle_pause(self):
         self.paused = not self.paused
-        self.pause_button.setText("Resume" if self.paused else "Pause")
+        self.pause_button.setText("Resume All" if self.paused else "Pause All")
         if self.worker is not None:
-            job = self.jobs[self.current_id]
-            if self.paused:
-                job.elapsed = time.monotonic() - self.started
-            else:
-                self.started = time.monotonic() - job.elapsed
-            job.paused = self.paused
-            self.worker.control.pause(self.paused)
+            self.set_file_paused(self.current_id, self.paused)
             self.update_row(self.current_id)
         self.schedule()
 
+    def cancel_file(self, key):
+        job = self.jobs[key]
+        if job.state in TERMINAL or job.cancelling:
+            return
+        if key == self.current_id and self.worker is not None:
+            job.cancelling = True
+            self.worker.control.cancel()
+            self.log_job("Cancellation requested")
+            self.activity.show_job(job)
+            self.update_row(key)
+            self.update_footer()
+        elif job.state == "Queued":
+            self.pending = deque(entry for entry in self.pending if entry[0] != key)
+            self.record(key, "Cancelled", 0)
+
     def cancel_all(self):
+        self.paused = False
+        self.pause_button.setText("Pause All")
         while self.pending:
             key, _ = self.pending.popleft()
             self.record(key, "Cancelled", 0)
-        if self.worker is not None:
-            self.worker.control.cancel()
-        self.paused = False
-        self.pause_button.setText("Pause")
+        if self.current_id is not None:
+            self.cancel_file(self.current_id)
         self.update_footer()
 
     def expected_review(self, job):
         pair = job.pair or self.current_pair()
         return job.review or project_path(output_base(job.source, job.root, self.output_path.text() or None,
                                                       self.mirror.isChecked(), pair), pair)
+
+    def saved_review_location(self, job):
+        pair = job.pair or self.current_pair()
+        review = self.expected_review(job)
+        if review.is_file() or job.pair or pair[0] not in {"auto", "zh"}:
+            return review, pair
+        alternate = ("zh" if pair[0] == "auto" else "auto", pair[1])
+        base = output_base(job.source, job.root, self.output_path.text() or None, self.mirror.isChecked(), alternate)
+        fallback = project_path(base, alternate)
+        return (fallback, alternate) if fallback.is_file() else (review, pair)
+
+    def selected_video_key(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            return self.row_key(row)
+        return next(iter(self.jobs)) if len(self.jobs) == 1 else None
+
+    def export_selected_mp4(self):
+        key = self.selected_video_key()
+        if key is None:
+            self.log("Select a video in the queue to export its MP4.")
+        else:
+            self.export_saved_mp4(key)
+
+    def preview_selected_mp4(self):
+        key = self.selected_video_key()
+        if key is None:
+            self.log("Select a video in the queue to preview its MP4.")
+        else:
+            self.preview_saved_mp4(key)
+
+    def preview_saved_mp4(self, key):
+        job = self.jobs[key]
+        path = job.exported_video
+        if path is None or not path.is_file():
+            try:
+                review, pair = self.saved_review_location(job)
+                suffix_length = len(project_path(Path("video"), pair).name) - len("video")
+                name = review.name[:-suffix_length] + f".hard-{pair[1]}.mp4"
+                path = review.with_name(name)
+            except (OSError, ValueError) as error:
+                self.log(f"Could not locate the video export: {error}")
+                return
+        if not path.is_file():
+            QMessageBox.information(self, "Preview MP4", "Export this video as an MP4 before opening its preview.")
+            return
+        from .widgets.video_preview import VideoPreview
+
+        preview = VideoPreview(path, self)
+        preview.show()
+
+    def export_saved_mp4(self, key):
+        job = self.jobs[key]
+        if key == self.current_id or job.state == "Queued":
+            self.log("Wait for this video to finish before exporting.")
+            return
+        if job.source.suffix.lower() not in VIDEO:
+            self.log("Select a video file to export an MP4.")
+            return
+        if self.editor.job is job and self.editor.dirty:
+            self.log("Save your subtitle edits before exporting the video.")
+            return
+        try:
+            review, pair = self.saved_review_location(job)
+            cues = load_project(review, job.source)
+        except FileNotFoundError:
+            self.log(f"{job.source.name} · Translate this video first to create saved subtitles.")
+            return
+        except (ValueError, OSError, TypeError) as error:
+            self.log(f"Could not export saved subtitles: {error}")
+            return
+        job.review, job.pair = review, pair
+        self.log(f"{job.source.name} · Exporting MP4 using saved subtitles")
+        self.start(keys=[key], edited=cues)
 
     def open_review(self, key):
         job = self.jobs[key]
@@ -833,7 +1042,7 @@ class MainWindow(QMainWindow):
             self.log("Save the current subtitle edits before opening another review.")
             return
         try:
-            review = self.expected_review(job)
+            review, pair = self.saved_review_location(job)
             cues = load_project(review, job.source)
         except FileNotFoundError:
             self.log("Translate the file to create a subtitle review.")
@@ -842,7 +1051,7 @@ class MainWindow(QMainWindow):
             self.log(f"Could not open subtitle review: {error}")
             return
         job.review = review
-        job.pair = job.pair or self.current_pair()
+        job.pair = pair
         self.editor.populate(job, cues)
         self.tabs.setCurrentWidget(self.editor)
 
@@ -878,18 +1087,18 @@ class MainWindow(QMainWindow):
             return
         job = self.jobs[self.current_id]
         job.notes.append(message)
+        if message.startswith(("Subtitle review:", "Voiceover unavailable:")):
+            job.review_summary = message
         if message.startswith(("Provider rate limit", "Translation request failed")):
             job.detail, job.waiting = message, True
+            self.activity.show_job(job)
         monitor = self.job_monitors.get(self.current_id)
         if monitor is not None:
             monitor.refresh()
-        self.log(f"{job.source.name} · {message}")
+        self.activity.append(f"{job.source.name} · {message}", cue_warning=message.startswith("Review cue #"))
 
     def log(self, message):
         self.activity.append(message)
-        first = message.splitlines()[0] if message else ""
-        self.last_log.setText(first[:43] + ("…" if len(first) > 43 else ""))
-        self.last_log.setToolTip(first)
 
     def update_footer(self):
         count = len(self.batch)
@@ -900,6 +1109,7 @@ class MainWindow(QMainWindow):
         failed = sum(stage == "Failed" for stage, _ in self.batch.values())
         cancelled = sum(stage == "Cancelled" for stage, _ in self.batch.values())
         self.summary.setText(f"{completed} / {count} completed · {failed} failed · {cancelled} cancelled")
+        self.activity.batch.setText(f"Batch · {self.overall.value()}% · {self.summary.text()}")
         visible = len(self.visible_rows())
         checked = len(self.checked_keys())
         state = Qt.CheckState.Unchecked
@@ -915,10 +1125,17 @@ class MainWindow(QMainWindow):
         busy = bool(self.worker or self.pending)
         stage = "Paused" if self.paused else self.jobs[self.current_id].state if self.current_id is not None else (
             "Scanning folder…" if self.scanner is not None else "Ready")
+        if self.current_id is not None and not self.paused:
+            job = self.jobs[self.current_id]
+            if job.state not in TERMINAL:
+                stage = f"{'Cancelling…' if job.cancelling else 'Paused' if job.paused else stage} · {job.progress}%"
         self.stage.setText(stage)
         self.pause_button.setEnabled(busy)
         self.cancel_button.setEnabled(busy)
         self.start_button.setEnabled(bool(checked) and not self.closing)
+        if DOCKER_PROJECT:
+            eligible = any(key != self.current_id and self.jobs[key].state != "Queued" for key in self.checked_keys())
+            self.retranslate_button.setEnabled(eligible and not self.closing)
 
     def dragEnterEvent(self, event):
         if any(url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in SUPPORTED

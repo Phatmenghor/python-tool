@@ -8,11 +8,5 @@ WORKDIR /opt/shadow
 COPY requirements.txt .
 RUN python -m pip install --no-cache-dir -r requirements.txt
 COPY app app
-COPY web web
 COPY scripts scripts
-EXPOSE 8080
-CMD ["python", "-m", "app.server"]
-
-FROM base AS nllb
-RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.6,<3" \
-    && python -m pip install --no-cache-dir "transformers>=4.48,<5"
+CMD ["python", "-m", "app.desktop_worker"]

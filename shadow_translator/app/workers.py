@@ -2,6 +2,7 @@
 from PySide6.QtCore import QThread, Signal
 
 from .config import scan_inputs
+from .docker_worker import DOCKER_PROJECT, DockerControl, run_docker
 from .media_pipeline import Cancelled, Control, Pipeline
 
 
@@ -34,10 +35,13 @@ class FileWorker(QThread):
         super().__init__(parent)
         self.source, self.base, self.settings = source, base, settings
         self.edited, self.whisper = edited, whisper
-        self.control = Control()
+        self.control = DockerControl() if DOCKER_PROJECT else Control()
 
     def run(self):
         try:
+            if DOCKER_PROJECT:
+                run_docker(self)
+                return
             pipeline = Pipeline(self.settings, self.control,
                                 self.progress.emit, self.diagnostic.emit, self.whisper, self.metadata.emit, self.activity.emit)
             self.succeeded.emit(pipeline.run(self.source, self.base, self.edited))

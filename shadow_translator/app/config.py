@@ -65,6 +65,7 @@ class Settings:
     khmer: bool = True
     bilingual: bool = True
     dubbing: bool = False
+    docker_voiceover: bool = True
     geometry: str = ""
     style: Style = field(default_factory=Style)
 

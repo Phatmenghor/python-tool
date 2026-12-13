@@ -9,8 +9,8 @@ case "${1:-downloader}" in
     imports='import PySide6, yt_dlp, requests, PIL'
     ;;
   translator)
-    project="$root/shadow_translator"
-    imports='import PySide6, faster_whisper, deep_translator, edge_tts, openai'
+    shift
+    exec "$root/shadow_translator_docker/start.sh" start "$@"
     ;;
   -h|--help)
     printf 'Usage: %s [downloader|translator]\n' "$0"

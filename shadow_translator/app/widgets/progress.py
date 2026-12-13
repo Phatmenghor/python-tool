@@ -6,15 +6,45 @@ STEPS = ("Prepare", "Transcribe", "Translate", "Export")
 
 
 def step_index(stage):
-    if stage == "Extracting Audio":
+    if stage in {"Preparing Docker", "Extracting Audio"}:
         return 0
     if stage.startswith("Transcribing"):
         return 1
     if stage.startswith("Translating"):
         return 2
-    if stage in {"Rendering Video", "Synthesizing Voice"}:
+    if stage in {"Rendering Video", "Exporting Subtitles", "Synthesizing Voice"}:
         return 3
     return None
+
+
+
+def job_step_states(job):
+    active = job.last_step if job.state in {"Failed", "Cancelled"} else step_index(job.state)
+    states = []
+    for index in range(len(STEPS)):
+        if index == active:
+            if job.state in {"Failed", "Cancelled"}:
+                state = job.state
+            else:
+                state = "Paused" if job.paused else "In progress"
+        elif index in job.steps:
+            state = "Done"
+        elif (active is not None and index < active) or job.state == "Completed":
+            state = "Skipped"
+        else:
+            state = "Waiting"
+        states.append(state)
+    return states
+
+
+def cue_progress_text(job):
+    if not job.cues_total:
+        return ""
+    done, total = job.cues_done, job.cues_total
+    detail = f"Translation: {done:,}/{total:,} cues ({done / total:.1%}) · {total - done:,} remaining"
+    if job.state.startswith("Translating") and done < total:
+        detail += f" · Current cue #{done + 1:,}"
+    return detail
 
 
 def format_elapsed(seconds):

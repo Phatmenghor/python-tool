@@ -104,6 +104,65 @@ def test_narration_places_audio_on_cue_and_pads_silence(tmp_path):
     tts.assert_called_once()
 
 
+def test_narration_retries_with_backoff_and_falls_back_to_alternate_voice(tmp_path):
+    ffmpeg = MagicMock()
+
+    def run(args, **_kwargs):
+        with wave.open(args[-1], "wb") as clip:
+            clip.setparams((1, 2, SAMPLE_RATE, 240, "NONE", "not compressed"))
+            clip.writeframes(array("h", [500] * 240).tobytes())
+
+    ffmpeg.run.side_effect = run
+    calls = []
+    sleeps = []
+
+    def fake_speak(text, voice, _path):
+        calls.append((text, voice))
+        if voice == "km-KH-SreymomNeural":
+            raise RuntimeError("close code 1006, received: turn.start, response")
+
+    with patch("app.media_pipeline.speak", side_effect=fake_speak):
+        build_narration(
+            [Cue(0, 500, "你", "តើឯងចង់ស៊ីពួកយើងមែនទេ?"), Cue(500, 1000, "好", "លោកតា!")],
+            MediaInfo(2, True, True),
+            "km-KH-SreymomNeural",
+            tmp_path,
+            ffmpeg,
+            Control(),
+            lambda _: None,
+            alternate_voices=("km-KH-SreymomNeural", "km-KH-PisethNeural"),
+            sleeper=sleeps.append,
+        )
+    assert calls == [
+        ("តើឯងចង់ស៊ីពួកយើងមែនទេ?", "km-KH-SreymomNeural"),
+        ("តើឯងចង់ស៊ីពួកយើងមែនទេ?", "km-KH-SreymomNeural"),
+        ("តើឯងចង់ស៊ីពួកយើងមែនទេ?", "km-KH-PisethNeural"),
+        ("លោកតា!", "km-KH-SreymomNeural"),
+        ("លោកតា!", "km-KH-SreymomNeural"),
+        ("លោកតា!", "km-KH-PisethNeural"),
+    ]
+    assert round(sum(sleeps), 2) == 4.30
+    logs = [entry.args[0] for entry in ffmpeg.log.call_args_list]
+    assert any("falling back to km-KH-PisethNeural" in msg for msg in logs)
+
+
+def test_narration_raises_when_all_voices_fail(tmp_path):
+    ffmpeg = MagicMock()
+    with patch("app.media_pipeline.speak", side_effect=RuntimeError("close code 1006")):
+        with pytest.raises(RuntimeError, match="close code 1006"):
+            build_narration(
+                [Cue(0, 500, "你", "តើ")],
+                MediaInfo(1, True, True),
+                "km-KH-SreymomNeural",
+                tmp_path,
+                ffmpeg,
+                Control(),
+                lambda _: None,
+                alternate_voices=("km-KH-SreymomNeural", "km-KH-PisethNeural"),
+                sleeper=lambda _s: None,
+            )
+
+
 def test_whisper_locks_chinese_word_timing_and_cuda_fallback():
     model = MagicMock()
     seg = SimpleNamespace(start=0.1, end=0.5, text=" 你好 ", words=[SimpleNamespace(start=0.1, end=0.3, word="你")])

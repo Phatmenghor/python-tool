@@ -19,7 +19,7 @@ from .config import OFFLINE_ENGINE, OLLAMA_ENGINE, VIDEO, write_json
 from .srt_utils import Cue, ass_text, load_project, project_path, read_srt, save_project, write_srt
 from .translator_engine import create_translator, process_flags
 
-from .languages import LANGUAGES, language_name, narration_voice
+from .languages import LANGUAGES, language_name, narration_voice, voices_for
 
 SAMPLE_RATE = 24_000
 EVEN_FRAME = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
@@ -309,13 +309,24 @@ def speak(text, voice, path):
     asyncio.run(render())
 
 
-def build_narration(cues, info, voice, temporary, ffmpeg, control, update):
+def _sleep_with_checkpoint(duration, control, sleeper=time.sleep):
+    remaining = duration
+    while remaining > 0:
+        control.checkpoint()
+        step = min(remaining, 0.15)
+        sleeper(step)
+        remaining -= step
+
+
+def build_narration(cues, info, voice, temporary, ffmpeg, control, update, *, alternate_voices=(), sleeper=time.sleep):
     """Place PCM samples at their cue offsets, including overlapping cues."""
     duration = info.duration
     if duration <= 0 or duration > 24 * 3600:
         raise ValueError("Dubbing requires a known media duration of up to 24 hours.")
+    candidates = tuple(dict.fromkeys((voice, *alternate_voices)))
     samples = round(duration * SAMPLE_RATE)
     raw, wav = temporary / "timeline.pcm", temporary / "narration.wav"
+    synthesized = 0
     with raw.open("w+b") as timeline:
         timeline.truncate(samples * 2)
         for index, cue in enumerate(cues):
@@ -324,16 +335,29 @@ def build_narration(cues, info, voice, temporary, ffmpeg, control, update):
             available = min(samples - start, round((cue.end - cue.start) * SAMPLE_RATE / 1000))
             if not cue.khmer.strip() or available < 1:
                 continue
+            if synthesized > 0:
+                _sleep_with_checkpoint(0.3, control, sleeper)
             mp3, clip = temporary / "cue.mp3", temporary / "cue.wav"
-            for attempt in range(2):
-                try:
-                    speak(cue.khmer, voice, mp3)
+            last_error = None
+            for voice_index, candidate in enumerate(candidates):
+                for attempt in range(2):
+                    try:
+                        speak(cue.khmer, candidate, mp3)
+                        last_error = None
+                        break
+                    except Exception as error:
+                        control.checkpoint()
+                        last_error = error
+                        if attempt == 0:
+                            ffmpeg.log(f"Retrying speech synthesis for cue {index + 1} with {candidate} in 2s.")
+                            _sleep_with_checkpoint(2.0, control, sleeper)
+                if last_error is None:
+                    synthesized += 1
                     break
-                except Exception:
-                    control.checkpoint()
-                    if attempt == 1:
-                        raise
-                    ffmpeg.log(f"Retrying speech synthesis for cue {index + 1}.")
+                if voice_index + 1 < len(candidates):
+                    ffmpeg.log(f"Voice {candidate} unavailable for cue {index + 1}; falling back to {candidates[voice_index + 1]}.")
+            if last_error is not None:
+                raise last_error
             control.checkpoint()
             decode = ["-i", str(mp3), "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le"]
             ffmpeg.run([*decode, str(clip)])
@@ -450,7 +474,10 @@ class Pipeline:
                 translator = None
                 try:
                     if source_code != target_code:
-                        translator = create_translator(self.settings, self.control.checkpoint, self.log)
+                        def log_translation(message):
+                            self.log(f"{message} · Cue #{translated_count + 1:,}/{len(cues):,}")
+
+                        translator = create_translator(self.settings, self.control.checkpoint, log_translation)
                     for index in range(translated_count, len(cues)):
                         self.control.checkpoint()
                         cue = cues[index]
@@ -570,7 +597,7 @@ class Pipeline:
                     self.report_work("Synthesizing narration", round(ratio * len(cues)), len(cues))
 
                 narration = build_narration(cues, info, narration_voice(settings), temporary, self.ffmpeg, self.control,
-                                            voice_progress)
+                                            voice_progress, alternate_voices=voices_for(target_code))
                 return dub_command(source, narration, dub, info)
             renders.append((prepare_dub, dub, f".dubbed-{target_code}" + ext))
         for index, (command, path, suffix) in enumerate(renders):

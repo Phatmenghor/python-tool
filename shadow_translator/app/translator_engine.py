@@ -80,7 +80,8 @@ class Translator(ABC):
                         raise RuntimeError(f"Translation failed: {error}") from error
                     wait = (10, 30)[attempt] if limited else 2 ** attempt
                     reason = "Provider rate limit" if limited else "Translation request failed"
-                    self.log(f"{reason}. Retrying in {wait}s ({attempt + 1}/2).")
+                    detail = " ".join(str(error).split())[:240] or type(error).__name__
+                    self.log(f"{reason}. Retrying in {wait}s ({attempt + 1}/2). Cause: {detail}")
                     self.delay(wait)
                 else:
                     results.append(result.strip())

@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 
 from .selector import ReadableSelector
 from .settings_layout import WrappingField, WrappingSelector, responsive_form
+from ..docker_worker import DOCKER_PROJECT, docker_model_label
 from ..config import ENGINES, FONTS, MODELS, OFFLINE_ENGINE, OLLAMA_ENGINE, OLLAMA_ENDPOINT, Style
 from ..theme import button
 from ..translator_engine import local_model_name, offline_cache_status
@@ -115,9 +116,10 @@ class SettingsDialog(QDialog):
         color_row.addStretch()
         for name, widget in (
             ("Whisper model", self.model), ("Translation provider", self.engine),
-            ("Ollama model name", self.llm_model), (f"{language_name(settings.target_language)} voice", self.voice),
+            ("Qwen model (optional)" if DOCKER_PROJECT else "Ollama model name", self.llm_model), (f"{language_name(settings.target_language)} voice", self.voice),
         ):
-            form.addRow(name, widget)
+            if not DOCKER_PROJECT or widget is not self.engine:
+                form.addRow(name, widget)
         self.ollama_help = QLabel(f"Connects to {OLLAMA_ENDPOINT}. Install a local model and run Ollama in local-only mode.")
         self.ollama_help.setWordWrap(True)
         form.addRow(self.ollama_help)
@@ -154,6 +156,13 @@ class SettingsDialog(QDialog):
         return control
 
     def update_provider(self, *_):
+        if DOCKER_PROJECT:
+            self.llm_model.setPlaceholderText(docker_model_label())
+            self.ollama_help.setText("Leave this blank to use Auto. Enter an installed Qwen model name only to override it.")
+            self.llm_model.setEnabled(True)
+            self.ollama_help.show()
+            self.offline_help.hide()
+            return
         enabled = self.engine.currentText() == OLLAMA_ENGINE
         offline = self.engine.currentText() == OFFLINE_ENGINE
         self.offline_help.setVisible(offline)
@@ -182,7 +191,7 @@ class SettingsDialog(QDialog):
         style = self.current_style()
         try:
             style.validate()
-            if self.engine.currentText() == OLLAMA_ENGINE:
+            if not DOCKER_PROJECT and self.engine.currentText() == OLLAMA_ENGINE:
                 local_model_name(self.llm_model.text())
         except ValueError as error:
             QMessageBox.warning(self, "Check settings", str(error))

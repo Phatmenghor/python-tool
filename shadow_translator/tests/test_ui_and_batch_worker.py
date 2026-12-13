@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from threading import Event
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -161,7 +162,8 @@ def test_subtitle_search_shows_khmer_preview_and_retains_all_cues(window, tmp_pa
 def test_activity_log_is_a_reusable_live_window(window, qtbot):
     window.show()
     window.log("Before opening")
-    click(qtbot, window, "Activity Log")
+    assert sum(control.text() == "Logs" for control in window.findChildren(QPushButton)) == 1
+    click(qtbot, window, "Logs")
     assert window.activity.isVisible() and not window.activity.isModal()
     window.log("While open")
     assert "Before opening" in window.activity.output.toPlainText()
@@ -329,3 +331,106 @@ def test_offline_settings_reports_local_readiness(window, qtbot, dependencies, w
         dialog.engine.setCurrentText(OFFLINE_ENGINE)
         assert status in dialog.offline_help.text()
         assert lookup.called == dependencies
+
+
+def test_logs_show_live_stage_cue_counts_and_terminal_state(window, qtbot, tmp_path):
+    source = make_file(tmp_path, "lesson.srt")
+    window.add_sources(tmp_path, [source])
+    window.show()
+    click(qtbot, window, "Logs")
+    window.current_id = 0
+    window.started = time.monotonic()
+    window.on_progress("Preparing Docker", 1)
+    window.on_activity("Starting Docker", -1, -1)
+    assert window.activity.busy.isVisible()
+    window.on_progress("Translating → KM", 58)
+    window.on_activity("Translating subtitle cues", 4, 10)
+    assert window.activity.progress.value() == 58
+    assert "Translate\nIn progress" == window.activity.steps[2].text()
+    assert "4/10 translated (40.0%)" in window.activity.detail.text()
+    assert "6 remaining · Current cue #5" in window.activity.cues.text()
+    window.open_monitor(0)
+    monitor = window.job_monitors[0]
+    assert monitor.cues.text() == window.activity.cues.text()
+    assert "4/10 cues" in window.table.cellWidget(0, 5).format()
+    monitor.close()
+    assert "lesson.srt · Translating → KM · 58%" in window.activity.output.toPlainText()
+    assert "Translating subtitle cues · 4/10" in window.activity.output.toPlainText()
+    assert not window.activity.busy.isVisible()
+    window.record(0, "Completed", 100)
+    assert window.activity.progress.value() == 100
+    assert window.activity.steps[2].text() == "Translate\nDone"
+    assert "Completed" in window.activity.file.text()
+    window.current_id = None
+
+
+def test_per_file_monitor_pause_resume_cancel_and_remove(window, qtbot, tmp_path):
+    files = [make_file(tmp_path, name) for name in ("active.mp4", "queued.mp4")]
+    window.add_sources(tmp_path, files)
+    reached, finish_work = Event(), Event()
+
+    def run(pipeline, source, base, edited):
+        reached.set()
+        assert finish_work.wait(4)
+        pipeline.control.checkpoint()
+
+    with patch("app.media_pipeline.Pipeline.run", autospec=True, side_effect=run):
+        window.start()
+        try:
+            qtbot.waitUntil(reached.is_set)
+            window.open_monitor(0)
+            active = window.job_monitors[0]
+            qtbot.mouseClick(active.pause, Qt.MouseButton.LeftButton)
+            assert active.pause.text() == "Resume"
+            assert window.worker.control.paused
+            assert not window.paused
+            qtbot.mouseClick(active.pause, Qt.MouseButton.LeftButton)
+            assert not window.worker.control.paused
+            assert not active.remove.isVisible()
+            window.open_monitor(1)
+            queued = window.job_monitors[1]
+            qtbot.mouseClick(queued.cancel, Qt.MouseButton.LeftButton)
+            assert window.jobs[1].state == "Cancelled"
+            assert not window.worker.control.cancelled
+            qtbot.mouseClick(queued.remove, Qt.MouseButton.LeftButton)
+            assert 1 not in window.jobs and files[1].exists()
+            qtbot.mouseClick(active.cancel, Qt.MouseButton.LeftButton)
+            assert "Cancelling" in active.state.text()
+        finally:
+            finish_work.set()
+        qtbot.waitUntil(lambda: window.worker is None)
+    assert window.jobs[0].state == "Cancelled"
+    assert active.remove.isVisible()
+    qtbot.mouseClick(active.remove, Qt.MouseButton.LeftButton)
+    assert not window.jobs and files[0].exists()
+
+
+def test_log_groups_cue_warnings_but_preserves_details(window, qtbot, tmp_path):
+    source = make_file(tmp_path, "lesson.srt")
+    window.add_sources(tmp_path, [source])
+    window.current_id = 0
+    window.log_job("Review cue #2: possible repeated phrase.")
+    window.log_job("Subtitle review: 1 of 3 cues flagged.")
+    window.open_activity_log()
+    assert "1 of 3 cues flagged" in window.activity.output.toPlainText()
+    assert "Review cue #2" not in window.activity.output.toPlainText()
+    assert "Review cue #2" in "\n".join(line for line, _ in window.activity.entries)
+    window.activity.review_details.setChecked(True)
+    assert "Review cue #2" in window.activity.output.toPlainText()
+    window.activity.close()
+    window.current_id = None
+
+
+def test_import_translated_srt_preserves_source_and_timing(window, tmp_path):
+    source = make_file(tmp_path, "lesson.webm")
+    window.add_sources(tmp_path, [source])
+    editor = window.editor
+    editor.populate(window.jobs[0], [Cue(0, 1000, "你想吃我們嗎", "old")])
+    corrected = tmp_path / "corrected.km.srt"
+    text = "តើឯងចង់ស៊ីពួកយើងមែនទេ?"
+    corrected.write_text(f"1\n00:00:00,000 --> 00:00:01,000\n{text}\n", encoding="utf-8")
+    with patch("app.widgets.subtitle_editor.QFileDialog.getOpenFileName", return_value=(str(corrected), "")):
+        editor.import_translation()
+    assert editor.collect() == [Cue(0, 1000, "你想吃我們嗎", text)]
+    assert editor.dirty
+    editor.dirty = False

@@ -1,5 +1,5 @@
 """Settings and deterministic, portable output paths."""
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from hashlib import blake2s
 import json
 import os
@@ -7,18 +7,14 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
-from .languages import DEFAULT_PAIR, LANGUAGES, narration_voice, review_suffix
+from .languages import DEFAULT_PAIR, review_suffix
 
 VIDEO = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
 AUDIO = {".mp3", ".wav", ".m4a"}
 SUPPORTED = VIDEO | AUDIO | {".srt"}
 MODELS = ("tiny", "base", "small", "medium", "large-v3")
-VOICES = ("km-KH-SreymomNeural", "km-KH-PisethNeural")
 VARIANTS = ("Auto-Detect Chinese", "Simplified Chinese", "Traditional Chinese")
 OLLAMA_ENGINE = "Local Ollama (Free, Offline)"
-OFFLINE_ENGINE = "Offline NLLB (Local Model)"
-ENGINES = (OLLAMA_ENGINE, OFFLINE_ENGINE)
-FONTS = ("Kantumruy Pro", "Noto Sans Khmer", "Khmer OS", "Khmer Sangam MN", "Leelawadee UI")
 OUTPUT_FOLDER = "translated"
 
 
@@ -44,26 +40,19 @@ class Style:
 
 @dataclass
 class Settings:
-    input_file: str = ""
-    input_folder: str = ""
-    output_folder: str = ""
-    batch: bool = False
-    recursive: bool = True
-    mirror: bool = True
     source_language: str = DEFAULT_PAIR[0]
     target_language: str = DEFAULT_PAIR[1]
     variant: str = VARIANTS[0]
     model: str = "base"
     engine: str = OLLAMA_ENGINE
     llm_model: str = ""
-    voice: str = VOICES[0]
     hard: bool = True
     soft: bool = False
     chinese: bool = False
     khmer: bool = True
     bilingual: bool = True
     dubbing: bool = False
-    geometry: str = ""
+    voice: str = "km-KH-SreymomNeural"
     style: Style = field(default_factory=Style)
 
 
@@ -81,48 +70,6 @@ def write_json(path, value):
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
-
-
-class Config:
-    def __init__(self, path=None):
-        self.path = Path(path) if path else Path.home() / ".shadow_translator" / "config.json"
-
-    def load(self):
-        settings = Settings()
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return settings
-        if not isinstance(data, dict):
-            return settings
-        for name, default in asdict(settings).items():
-            if name != "style" and type(data.get(name)) is type(default):
-                setattr(settings, name, data[name])
-        if isinstance(data.get("style"), dict):
-            style = Style(**{name: data["style"][name] for name, default in asdict(Style()).items()
-                             if type(data["style"].get(name)) is type(default)})
-            try:
-                style.validate()
-                settings.style = style
-            except ValueError:
-                pass
-        if settings.engine not in ENGINES:
-            settings.llm_model = ""
-        for name, choices, default in (
-            ("model", MODELS, "base"), ("engine", ENGINES, OLLAMA_ENGINE),
-            ("variant", VARIANTS, VARIANTS[0]),
-        ):
-            if getattr(settings, name) not in choices:
-                setattr(settings, name, default)
-        if settings.source_language not in (*LANGUAGES, "auto"):
-            settings.source_language = DEFAULT_PAIR[0]
-        if settings.target_language not in LANGUAGES:
-            settings.target_language = DEFAULT_PAIR[1]
-        settings.voice = narration_voice(settings)
-        return settings
-
-    def save(self, settings):
-        write_json(self.path, asdict(settings))
 
 
 def safe_component(text, limit=90):

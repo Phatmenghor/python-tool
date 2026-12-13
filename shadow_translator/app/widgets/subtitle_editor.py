@@ -1,13 +1,13 @@
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QStyledItemDelegate, QTableWidget,
+    QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QStyledItemDelegate, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..config import FONTS
 from ..languages import DEFAULT_PAIR, language_name
-from ..srt_utils import edited_cue, format_time
+from ..srt_utils import edited_cue, format_time, read_srt
 from ..theme import button, muted
 
 
@@ -40,6 +40,8 @@ class SubtitleEditor(QWidget):
         toolbar.addWidget(self.name, 1)
         self.save = button("Save Edits", lambda: self.submit(False))
         self.render = button("Re-Render Video with Edited Subtitles", lambda: self.submit(True), True)
+        self.import_srt = button("Import Translated SRT", self.import_translation)
+        toolbar.addWidget(self.import_srt)
         toolbar.addWidget(self.save)
         toolbar.addWidget(self.render)
         layout.addLayout(toolbar)
@@ -79,6 +81,7 @@ class SubtitleEditor(QWidget):
         self.set_available(False)
 
     def set_available(self, available):
+        self.import_srt.setEnabled(available)
         self.save.setEnabled(available)
         self.render.setEnabled(available)
         self.table.setEnabled(available)
@@ -169,6 +172,28 @@ class SubtitleEditor(QWidget):
             except ValueError as error:
                 raise ValueError(f"Cue {row + 1}: {error}") from error
         return cues
+
+    def import_translation(self):
+        if self.job is None:
+            return
+        filename, _ = QFileDialog.getOpenFileName(self, "Import translated subtitles", "", "SubRip subtitles (*.srt)")
+        if not filename:
+            return
+        try:
+            incoming = read_srt(filename)
+            current = self.collect()
+            if [(cue.start, cue.end) for cue in incoming] != [(cue.start, cue.end) for cue in current]:
+                raise ValueError("The SRT must match this project's cue count and timestamps.")
+        except (OSError, ValueError) as error:
+            self.error.setText(str(error))
+            return
+        self.loading = True
+        for row, cue in enumerate(incoming):
+            self.table.item(row, 4).setText(cue.chinese)
+        self.loading = False
+        self.filter_cues()
+        self.changed()
+        self.error.setText(f"Imported {len(incoming):,} translated cues. Save or re-render to apply them.")
 
     def submit(self, render):
         if self.job is None:

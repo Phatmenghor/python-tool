@@ -1,0 +1,49 @@
+"""Background batch scanning and per-file processing."""
+from PySide6.QtCore import QThread, Signal
+
+from .config import scan_inputs
+from .media_pipeline import Cancelled, Control, Pipeline
+
+
+class ScanWorker(QThread):
+    scanned = Signal(object, object)
+    failed = Signal(str)
+
+    def __init__(self, root, recursive, excluded, parent=None):
+        super().__init__(parent)
+        self.root, self.recursive, self.excluded = root, recursive, excluded
+
+    def run(self):
+        try:
+            self.scanned.emit(self.root, scan_inputs(self.root, batch=True, recursive=self.recursive,
+                                                     excluded=self.excluded))
+        except (OSError, ValueError) as error:
+            self.failed.emit(str(error))
+
+
+class FileWorker(QThread):
+    progress = Signal(str, int)
+    diagnostic = Signal(str)
+    metadata = Signal(object)
+    succeeded = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, source, base, settings, api_key=None, edited=None, whisper=None, parent=None):
+        super().__init__(parent)
+        self.source, self.base, self.settings = source, base, settings
+        self.api_key, self.edited, self.whisper = api_key, edited, whisper
+        self.control = Control()
+
+    def run(self):
+        try:
+            pipeline = Pipeline(self.settings, self.api_key, self.control,
+                                self.progress.emit, self.diagnostic.emit, self.whisper, self.metadata.emit)
+            self.succeeded.emit(pipeline.run(self.source, self.base, self.edited))
+        except Cancelled:
+            self.cancelled.emit()
+        except Exception as error:
+            if self.control.cancelled:
+                self.cancelled.emit()
+            else:
+                self.failed.emit(str(error))

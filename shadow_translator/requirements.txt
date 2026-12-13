@@ -1,0 +1,7 @@
+PySide6>=6.8,<7
+faster-whisper>=1.1,<2
+deep-translator>=1.11,<2
+edge-tts>=7,<8
+openai>=1.60,<3
+pytest>=8,<10
+pytest-qt>=4.4,<5

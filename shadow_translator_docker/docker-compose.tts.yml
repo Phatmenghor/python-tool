@@ -1,5 +1,9 @@
 services:
   app:
+    build:
+      context: .
+      dockerfile: Dockerfile.tts
+    image: shadow_translator_docker-app-tts:latest
     environment:
       SHADOW_OFFLINE_KHMER_TTS: "1"
       SHADOW_OFFLINE_KHMER_TTS_MODEL: ${SHADOW_OFFLINE_KHMER_TTS_MODEL:-facebook/mms-tts-khm}
@@ -8,7 +12,7 @@ services:
       - hf_cache:/data/hf_cache
 
   khmer-tts-init:
-    image: shadow_translator_docker-app:latest
+    image: shadow_translator_docker-app-tts:latest
     environment:
       SHADOW_OFFLINE_KHMER_TTS_MODEL: ${SHADOW_OFFLINE_KHMER_TTS_MODEL:-facebook/mms-tts-khm}
       HF_HOME: /data/hf_cache

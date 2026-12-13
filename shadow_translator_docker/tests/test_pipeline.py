@@ -96,7 +96,7 @@ def test_khmer_video_has_one_mp4_with_burned_text_and_dubbed_audio(tmp_path):
     narration = tmp_path / "narration.wav"
     with patch("app.media_pipeline.build_narration", return_value=narration) as voice:
         result = worker.run(source, tmp_path / "movie", edited=[Cue(0, 1000, "你好", "សួស្តី")])
-    assert voice.call_args.args[2] == "km-KH-SreymomNeural"
+    assert voice.call_args.args[2] == "km-KH-PisethNeural"
     assert [path.name for path in result.files] == ["movie.hard-km.mp4"]
     command = worker.ffmpeg.run.call_args.args[0]
     assert "1:a:0" in command and "0:a:0?" not in command

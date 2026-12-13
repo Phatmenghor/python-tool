@@ -2,7 +2,7 @@
 LANGUAGES = {
     "zh": ("Chinese", "zho", ("zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural")),
     "en": ("English", "eng", ("en-US-JennyNeural", "en-US-GuyNeural")),
-    "km": ("Khmer", "khm", ("km-KH-SreymomNeural", "km-KH-PisethNeural")),
+    "km": ("Khmer", "khm", ("km-KH-PisethNeural", "km-KH-SreymomNeural")),
     "th": ("Thai", "tha", ("th-TH-PremwadeeNeural", "th-TH-NiwatNeural")),
     "vi": ("Vietnamese", "vie", ("vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural")),
     "ja": ("Japanese", "jpn", ("ja-JP-NanamiNeural", "ja-JP-KeitaNeural")),

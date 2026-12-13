@@ -44,10 +44,10 @@ def resolve_voice_profile(default_voice, speaker=""):
         return default_voice, "+0%", "+0Hz"
     slot, rate, pitch = preset
     voices = _language_voices(default_voice)
+    if slot == "male" and voices:
+        return next((v for v in voices if "Piseth" in v or "Guy" in v or "Yunxi" in v), voices[0]), rate, pitch
     if slot == "female" and voices:
-        return voices[0], rate, pitch
-    if slot == "male" and len(voices) > 1:
-        return voices[1], rate, pitch
+        return next((v for v in voices if "Sreymom" in v or "Jenny" in v or "Xiaoxiao" in v), voices[0]), rate, pitch
     return default_voice, rate, pitch
 
 
@@ -126,20 +126,26 @@ def _fetch_single_voice(text, voice, cache, temporary, control, log, cue_number,
             pending.unlink(missing_ok=True)
 
 
-def speech_clip(text, voice, temporary, control, log, cue_number, *, rate="+0%", pitch="+0Hz"):
+def speech_clip(text, voice, temporary, control, log, cue_number, *, rate="+0%", pitch="+0Hz", demoted_voices=None):
     cache = Path(os.getenv("SHADOW_NARRATION_CACHE", "/data/narration"))
     try:
         cache.mkdir(parents=True, exist_ok=True)
     except OSError:
         cache = temporary
 
-    candidates = (voice, *_alternate_voices(voice))
+    raw_candidates = (voice, *_alternate_voices(voice))
+    if demoted_voices:
+        candidates = tuple(sorted(raw_candidates, key=lambda v: v in demoted_voices))
+    else:
+        candidates = raw_candidates
     last_error = None
     for index, candidate in enumerate(candidates):
         try:
             return _fetch_single_voice(text, candidate, cache, temporary, control, log, cue_number, rate=rate, pitch=pitch)
         except VoiceoverUnavailable as error:
             last_error = error
+            if demoted_voices is not None:
+                demoted_voices.add(candidate)
             if index + 1 < len(candidates):
                 log(f"Voice {candidate} unavailable for cue #{cue_number}; falling back to {candidates[index + 1]}.")
     if voice.startswith("km-") and _offline_khmer_tts_available():
@@ -169,6 +175,7 @@ def build_narration(cues, info, voice, temporary, ffmpeg, control, update):
         raise ValueError("Dubbing requires a known media duration of up to 24 hours.")
     samples = round(duration * SAMPLE_RATE)
     raw, wav = temporary / "timeline.pcm", temporary / "narration.wav"
+    demoted_voices = set()
     with raw.open("w+b") as timeline:
         timeline.truncate(samples * 2)
         for index, cue in enumerate(cues):
@@ -181,7 +188,7 @@ def build_narration(cues, info, voice, temporary, ffmpeg, control, update):
                 continue
             cue_voice, cue_rate, cue_pitch = resolve_voice_profile(voice, getattr(cue, "speaker", ""))
             mp3 = speech_clip(cue.khmer, cue_voice, temporary, control, ffmpeg.log, index + 1,
-                              rate=cue_rate, pitch=cue_pitch)
+                              rate=cue_rate, pitch=cue_pitch, demoted_voices=demoted_voices)
             clip = temporary / "cue.wav"
             control.checkpoint()
             decode = ["-loglevel", "error", "-i", str(mp3), "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le"]

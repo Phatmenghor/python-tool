@@ -52,7 +52,7 @@ class Settings:
     khmer: bool = True
     bilingual: bool = True
     dubbing: bool = False
-    voice: str = "km-KH-SreymomNeural"
+    voice: str = "km-KH-PisethNeural"
     style: Style = field(default_factory=Style)
 
 

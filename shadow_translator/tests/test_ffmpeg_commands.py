@@ -111,7 +111,7 @@ def test_whisper_locks_chinese_word_timing_and_cuda_fallback():
     factory = MagicMock(side_effect=[RuntimeError("CUDA library missing"), model])
     modules = {"faster_whisper": SimpleNamespace(WhisperModel=factory),
                "ctranslate2": SimpleNamespace(get_cuda_device_count=lambda: 1)}
-    with patch.dict(sys.modules, modules):
+    with patch.dict(sys.modules, modules), patch("app.media_pipeline.decode_waveform", return_value=object()):
         cues, words = Whisper().transcribe(Path("speech.wav"), "base", 1, Control(), lambda _: None, lambda _: None)
     assert [call.kwargs["device"] for call in factory.call_args_list] == ["cuda", "cpu"]
     assert model.transcribe.call_args.kwargs["language"] == "zh"
@@ -184,3 +184,71 @@ def test_ffprobe_and_subprocess_progress_are_mocked(tmp_path):
     assert popen.call_args.args[0][0] == "ffmpeg"
     assert progress == [0.5]
     assert logs == ["Input source"]
+
+
+def test_selected_language_controls_subtitle_metadata_and_exports(tmp_path):
+    from app.config import Settings
+    from app.media_pipeline import Pipeline
+    from app.srt_utils import project_path
+
+    args = soft_sub_command("original.mkv", "en.srt", "out.mp4", "en")
+    assert "language=eng" in args and "title=English" in args
+    source = tmp_path / "lesson.srt"
+    source.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n", encoding="utf-8")
+    base = tmp_path / "lesson"
+    settings = Settings(source_language="zh", target_language="en", hard=False)
+    translator = MagicMock()
+    translator.translate.return_value = "Hello"
+    with patch("app.media_pipeline.create_translator", return_value=translator):
+        result = Pipeline(settings, "", Control(), lambda *_: None, lambda *_: None).run(source, base)
+    assert result.review == project_path(base, ("zh", "en"))
+    assert {path.name for path in result.files} == {"lesson.en.srt", "lesson.zh-en.srt"}
+    assert "Hello" in (tmp_path / "lesson.en.srt").read_text()
+
+
+def test_media_probe_and_waveform_without_ffmpeg(tmp_path):
+    pytest.importorskip("av")
+    from app.media_pipeline import FFmpeg, decode_waveform
+
+    audio = tmp_path / "sample.wav"
+    with wave.open(str(audio), "wb") as output:
+        output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        output.writeframes(array("h", [8192] * 1600).tobytes())
+    with patch("app.media_pipeline.shutil.which", return_value=None):
+        media = FFmpeg(Control(), lambda _: None)
+    assert media.probe(audio) == MediaInfo(0.1, False, True)
+    waveform = decode_waveform(audio, Control())
+    assert waveform.size == 1600
+    assert float(waveform[0]) == pytest.approx(0.25)
+
+
+def test_failed_translation_resumes_previous_transcription_and_cues(tmp_path):
+    source = tmp_path / "lesson.mp4"
+    source.touch()
+    base = tmp_path / "result"
+    settings = Settings(hard=False)
+    whisper = MagicMock()
+    whisper.transcribe.return_value = ([Cue(0, 500, "你好"), Cue(500, 1000, "再见")], [])
+    activity = []
+    first = Pipeline(settings, "", Control(), lambda *_: None, lambda *_: None, whisper,
+                     activity=lambda *event: activity.append(event))
+    first.ffmpeg = MagicMock()
+    first.ffmpeg.probe.return_value = MediaInfo(1, True, True)
+    provider = MagicMock()
+    provider.translate.side_effect = ["Hello", RuntimeError("Provider rate limit")]
+    with patch("app.media_pipeline.create_translator", return_value=provider):
+        with pytest.raises(RuntimeError, match="rate limit"):
+            first.run(source, base)
+    assert (tmp_path / "result.shadow.working.json").is_file()
+    assert ("Translating subtitle cues", 0, 2) in activity
+
+    second = Pipeline(settings, "", Control(), lambda *_: None, lambda *_: None, whisper)
+    provider.translate.side_effect = None
+    provider.translate.return_value = "Goodbye"
+    provider.translate.reset_mock()
+    with patch("app.media_pipeline.create_translator", return_value=provider):
+        result = second.run(source, base)
+    whisper.transcribe.assert_called_once()
+    provider.translate.assert_called_once_with("再见")
+    assert [cue.khmer for cue in load_project(result.review, source)] == ["Hello", "Goodbye"]
+    assert not (tmp_path / "result.shadow.working.json").exists()

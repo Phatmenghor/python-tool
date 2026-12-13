@@ -1,25 +1,31 @@
 from dataclasses import replace
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
-    QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QSpinBox, QVBoxLayout, QWidget,
+    QColorDialog, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from ..config import ENGINES, FONTS, MODELS, VOICES, Style
-from ..theme import button, muted
+from .selector import ReadableSelector
+from .settings_layout import WrappingField, WrappingSelector, responsive_form
+from ..config import ENGINES, FONTS, MODELS, Style
+from ..theme import button
+from ..languages import language_name, narration_voice, voices_for
 
-SAMPLE = "សូមស្វាគមន៍មកកាន់កម្មវិធីបកប្រែ Shadow"
-VOICE_NAMES = ["Sreymom · Female", "Piseth · Male"]
+SAMPLES = {"km": "សូមស្វាគមន៍មកកាន់កម្មវិធីបកប្រែ Shadow", "zh": "欢迎使用 Shadow 翻译",
+           "th": "ยินดีต้อนรับสู่ Shadow", "vi": "Chào mừng bạn đến với Shadow",
+           "ja": "Shadow へようこそ", "ko": "Shadow에 오신 것을 환영합니다",
+           "fr": "Bienvenue dans Shadow", "es": "Bienvenido a Shadow"}
 
 
 class StylePreview(QWidget):
-    def __init__(self, style):
+    def __init__(self, style, language="en"):
         super().__init__()
         self.style = style
+        self.sample = SAMPLES.get(language, "Welcome to Shadow Translator")
         self.setMinimumHeight(125)
-        self.setAccessibleName("Khmer subtitle style preview")
+        self.setAccessibleName("Subtitle style preview")
 
     def paintEvent(self, _event):
         style = self.style
@@ -31,12 +37,25 @@ class StylePreview(QWidget):
         font.setPixelSize(max(13, round(style.size * 0.56)))
         metrics = QFontMetricsF(font)
         available = max(1, self.width() - 24)
-        if metrics.horizontalAdvance(SAMPLE) > available:
-            font.setPixelSize(max(10, round(font.pixelSize() * available / metrics.horizontalAdvance(SAMPLE))))
-            metrics = QFontMetricsF(font)
+        wrapped = QTextLayout(self.sample, font)
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        wrapped.setTextOption(option)
+        wrapped.beginLayout()
+        lines = []
+        while (line := wrapped.createLine()).isValid():
+            line.setLineWidth(available)
+            lines.append(line)
+        wrapped.endLayout()
         text = QPainterPath()
-        y = max(metrics.ascent() + 8, self.height() - 18 - min(70, style.margin / 3))
-        text.addText((self.width() - metrics.horizontalAdvance(SAMPLE)) / 2, y, font, SAMPLE)
+        line_height = metrics.lineSpacing()
+        bottom = self.height() - 18 - min(70, style.margin / 3)
+        y = max(metrics.ascent() + 8, bottom - (len(lines) - 1) * line_height)
+        for line in lines:
+            start = line.textStart()
+            content = self.sample[start:start + line.textLength()].strip()
+            text.addText((self.width() - metrics.horizontalAdvance(content)) / 2, y, font, content)
+            y += line_height
         if style.shadow:
             painter.fillPath(text.translated(style.shadow / 2, style.shadow / 2), QColor("#101010"))
         if style.outline:
@@ -46,7 +65,7 @@ class StylePreview(QWidget):
 
 
 def combo(items, current):
-    control = QComboBox()
+    control = ReadableSelector()
     control.addItems(items)
     control.setCurrentText(current)
     return control
@@ -65,17 +84,26 @@ class SettingsDialog(QDialog):
         self.settings = replace(settings)
         self.api_key = api_key
         self.setWindowTitle("Translator settings & subtitle preview")
-        self.setMinimumWidth(550)
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        self.model = combo(MODELS, settings.model)
-        self.engine = combo(ENGINES, settings.engine)
-        self.endpoint = QLineEdit(settings.endpoint)
-        self.llm_model = QLineEdit(settings.llm_model)
+        screen = self.screen().availableGeometry()
+        self.resize(min(740, screen.width() - 36), min(700, screen.height() - 65))
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+        layout = QVBoxLayout(content)
+        translation_group = QGroupBox("Translation and Voice")
+        form = responsive_form(translation_group)
+        self.model = self.selector(MODELS, settings.model)
+        self.engine = self.selector(ENGINES, settings.engine)
+        self.endpoint = WrappingField(settings.endpoint)
+        self.llm_model = WrappingField(settings.llm_model)
         self.key = QLineEdit(api_key)
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setPlaceholderText("Session only, or set SHADOW_TRANSLATOR_API_KEY")
-        self.voice = combo(VOICE_NAMES, VOICE_NAMES[VOICES.index(settings.voice)])
+        self.key.setPlaceholderText("Optional API key")
+        self.voice_ids = voices_for(settings.target_language)
+        self.voice = self.selector(self.voice_ids, narration_voice(settings))
         self.font = combo(FONTS, settings.style.font)
         self.font.setEditable(True)
         self.font.setCurrentText(settings.style.font)
@@ -91,24 +119,40 @@ class SettingsDialog(QDialog):
         color_row.addStretch()
         for name, widget in (
             ("Whisper model", self.model), ("Translation provider", self.engine), ("API base URL", self.endpoint),
-            ("LLM model ID", self.llm_model), ("API key", self.key), ("Khmer voice", self.voice),
+            ("LLM model ID", self.llm_model), ("API key", self.key), (f"{language_name(settings.target_language)} voice", self.voice),
+        ):
+            form.addRow(name, widget)
+        key_help = QLabel("The API key is kept for this session. You can also set SHADOW_TRANSLATOR_API_KEY.")
+        key_help.setWordWrap(True)
+        form.addRow(key_help)
+        layout.addWidget(translation_group)
+        style_group = QGroupBox("Subtitle Style")
+        style_form = responsive_form(style_group)
+        for name, widget in (
             ("Font family", self.font), ("Font size", self.size), ("Text color", color_row),
             ("Outline thickness", self.outline), ("Shadow thickness", self.shadow), ("Bottom margin", self.margin),
         ):
-            form.addRow(name, widget)
+            style_form.addRow(name, widget)
         self.engine.currentIndexChanged.connect(self.update_provider)
         self.update_provider()
-        layout.addLayout(form)
-        layout.addWidget(muted("Subtitle preview · Khmer"))
-        self.preview = StylePreview(settings.style)
-        layout.addWidget(self.preview)
+        layout.addWidget(style_group)
+        self.preview = StylePreview(settings.style, settings.target_language)
+        style_form.addRow(self.preview)
         self.font.currentTextChanged.connect(self.refresh)
         for control in (self.size, self.outline, self.shadow, self.margin):
             control.valueChanged.connect(self.refresh)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        outer.addWidget(buttons)
+        self.refresh()
+
+    @staticmethod
+    def selector(items, current):
+        control = WrappingSelector()
+        control.addItems(items)
+        control.setCurrentText(current)
+        return control
 
     def update_provider(self, *_):
         enabled = self.engine.currentIndex() == 1
@@ -121,6 +165,7 @@ class SettingsDialog(QDialog):
 
     def refresh(self, *_):
         self.preview.style = self.current_style()
+        self.preview.setMinimumHeight(max(125, round(self.preview.style.size * 1.8)))
         self.preview.update()
 
     def choose_color(self):
@@ -141,6 +186,6 @@ class SettingsDialog(QDialog):
             return
         self.settings = replace(self.settings, model=self.model.currentText(), engine=self.engine.currentText(),
                                 endpoint=self.endpoint.text().strip(), llm_model=self.llm_model.text().strip(),
-                                voice=VOICES[self.voice.currentIndex()], style=style)
+                                voice=self.voice_ids[self.voice.currentIndex()], style=style)
         self.api_key = self.key.text().strip()
         super().accept()

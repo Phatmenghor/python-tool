@@ -9,16 +9,19 @@ import sys
 
 from PySide6.QtCore import QByteArray, QThreadPool, QTimer, Qt
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QPlainTextEdit, QSpinBox,
+    QApplication, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QSpinBox,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from .config import Config
+from .config import Config, profile_download_options
 from .platforms import ALL_PLATFORMS, MIXED_PLATFORMS, PLATFORMS, workspace_for_links
 from .theme import DARK_THEME, progress_bar
+from .widgets.activity_log import ActivityLog
 from .widgets.platform_tab import PlatformTab, button
 from .widgets.settings_dialog import SettingsDialog
-from .workers import ACTIVE, TERMINAL, DownloadWorker, FetchWorker, clipboard_links, parse_links
+from .widgets.website_preview import WebsitePreviewDialog
+from .widgets.selector import ReadableSelector
+from .workers import DOWNLOAD_UNAVAILABLE, TERMINAL, DownloadWorker, FetchWorker, clipboard_links, parse_links
 
 QUEUED = Qt.ConnectionType.QueuedConnection
 CUSTOM_WORKSPACE = "Add custom platform…"
@@ -48,6 +51,7 @@ class MainWindow(QMainWindow):
         if self.settings.geometry:
             self.restoreGeometry(QByteArray.fromBase64(self.settings.geometry.encode("ascii", "ignore")))
         self.update_summary()
+        self.update_monitor_visibility()
 
     def build(self):
         base = QWidget()
@@ -58,16 +62,20 @@ class MainWindow(QMainWindow):
         brand.setObjectName("brand")
         top.addWidget(brand)
         top.addSpacing(12)
-        self.platform_picker = QComboBox()
+        self.platform_picker = ReadableSelector()
         self.platform_picker.setAccessibleName("Platform workspace")
-        self.platform_picker.setToolTip("Switch workspace. All Platforms accepts links from multiple sites.")
         self.platform_picker.addItems((ALL_PLATFORMS, *PLATFORMS, CUSTOM_WORKSPACE))
         self.platform_picker.activated.connect(self.change_platform)
         top.addWidget(self.platform_picker)
         paste = button("Paste && Fetch", self.paste_and_fetch)
         paste.setToolTip("Read copied video or profile links and open the matching platform automatically.")
         top.addWidget(paste)
+        top.addWidget(button("Website Preview…", self.open_website_preview))
         top.addStretch()
+        self.fetch_activity = QLabel()
+        self.fetch_activity.setObjectName("muted")
+        self.fetch_activity.hide()
+        top.addWidget(self.fetch_activity)
         ffmpeg = QLabel("FFmpeg ready" if shutil.which("ffmpeg") and shutil.which("ffprobe") else "FFmpeg unavailable")
         ffmpeg.setObjectName("muted")
         ffmpeg.setToolTip("FFmpeg and FFprobe are required for stream merging, conversion, and audio presets.")
@@ -77,15 +85,11 @@ class MainWindow(QMainWindow):
         layout.addLayout(top)
         self.tabs = QStackedWidget()
         self.tabs.currentChanged.connect(self.sync_platform_picker)
+        self.tabs.currentChanged.connect(self.update_monitor_visibility)
         layout.addWidget(self.tabs, 1)
-        self.log_drawer = QPlainTextEdit()
-        self.log_drawer.setReadOnly(True)
-        self.log_drawer.setMaximumBlockCount(1500)
-        self.log_drawer.setMaximumHeight(150)
-        self.log_drawer.hide()
-        layout.addWidget(self.log_drawer)
+        self.activity_log = ActivityLog(self)
         footer = QHBoxLayout()
-        footer.addWidget(button("Activity Log", lambda: self.log_drawer.setVisible(self.log_drawer.isHidden())))
+        footer.addWidget(button("Activity Log", self.activity_log.open_window))
         self.summary = QLabel()
         footer.addWidget(self.summary)
         self.overall = progress_bar()
@@ -95,7 +99,8 @@ class MainWindow(QMainWindow):
         self.latest = QLabel()
         self.latest.setMaximumWidth(270)
         footer.addWidget(self.latest)
-        footer.addWidget(QLabel("Concurrent"))
+        self.concurrency_label = QLabel("Concurrent")
+        footer.addWidget(self.concurrency_label)
         self.concurrency = QSpinBox()
         self.concurrency.setRange(1, 5)
         self.concurrency.setValue(self.settings.concurrency)
@@ -148,7 +153,13 @@ class MainWindow(QMainWindow):
         tab.apply_display(self.settings)
         tab.fetch_requested.connect(self.fetch)
         tab.download_requested.connect(self.enqueue)
+        tab.profile_download_requested.connect(self.enqueue)
+        tab.workspace_download_requested.connect(self.enqueue_all_profiles)
+        tab.profile_settings_changed.connect(self.persist)
+        tab.open_output_requested.connect(self.open_folder)
+        tab.fetch_monitor.source_updated.connect(self.update_monitor_visibility)
         tab.cancel_requested.connect(self.cancel_tab)
+        tab.cancel_fetch_requested.connect(self.stop_fetch)
         tab.pause_requested.connect(self.pause_tab)
         tab.log.connect(self.log)
         if self.platform_picker.findText(platform) < 0:
@@ -179,6 +190,17 @@ class MainWindow(QMainWindow):
         if not urls:
             self.log("Copy a video, profile, or playlist link before using Paste & Fetch.")
             return
+        self.submit_links(urls)
+
+    def open_website_preview(self):
+        if not hasattr(self, "website_preview"):
+            self.website_preview = WebsitePreviewDialog(self)
+            self.website_preview.fetch_requested.connect(self.submit_links)
+        self.website_preview.show()
+        self.website_preview.raise_()
+        self.website_preview.activateWindow()
+
+    def submit_links(self, urls):
         tab = self.add_tab(workspace_for_links(urls))
         existing = parse_links(tab.url.toPlainText())
         tab.url.setPlainText("\n".join(dict.fromkeys(existing + urls)))
@@ -190,36 +212,83 @@ class MainWindow(QMainWindow):
     def fetch(self, tab, urls, start, end):
         if tab in self.fetchers or self.closing:
             return
+        tab.fetch_monitor.begin(urls)
         worker = FetchWorker(replace(self.settings), urls, start, end)
         self.fetchers[tab] = worker
+        self.update_fetch_activity()
+        tab.stop_fetch_button.setEnabled(True)
+        tab.stop_fetch_button.setText("Stop Fetch")
+        tab.stop_fetch_button.show()
         tab.fetch_button.setEnabled(False)
         tab.fetch_button.setText("Fetching…")
         worker.events.video.connect(tab.add_video, QUEUED)
+        worker.events.fetch_update.connect(tab.update_fetch_source, QUEUED)
+        worker.events.result.connect(lambda status, _, error: tab.fetch_monitor.finish(status == "Cancelled", error), QUEUED)
         worker.events.log.connect(self.log, QUEUED)
         worker.events.done.connect(lambda: self.fetch_done(tab), QUEUED)
         self.fetch_pool.start(worker)
 
+    def update_monitor_visibility(self, *_):
+        tab = self.tabs.currentWidget()
+        profile_list = bool(tab and tab.video_panel.isHidden())
+        for widget in (self.summary, self.overall, self.bandwidth, self.latest, self.concurrency, self.concurrency_label):
+            widget.setVisible(not profile_list)
+        self.update_fetch_activity()
+
+    def update_fetch_activity(self):
+        active = len(self.fetchers)
+        self.fetch_activity.setText(f"Fetching in {active} workspace{'s' if active != 1 else ''}")
+        tab = self.tabs.currentWidget()
+        self.fetch_activity.setVisible(active > 0 and not (tab and tab.video_panel.isHidden()))
+
+    def stop_fetch(self, tab):
+        worker = self.fetchers.get(tab)
+        if worker is not None:
+            tab.stop_fetch_button.setEnabled(False)
+            tab.stop_fetch_button.setText("Stopping…")
+            worker.control.cancel()
+
     def fetch_done(self, tab):
         self.fetchers.pop(tab, None)
+        self.update_fetch_activity()
+        tab.fetch_monitor.finish()
+        tab.stop_fetch_button.hide()
         tab.fetch_button.setEnabled(True)
         tab.fetch_button.setText("Fetch Links")
         self.log(f"{tab.platform} fetch finished. {len(tab.videos)} video(s) in the tab.")
         self.finish_close()
 
-    def enqueue(self, tab, keys):
+    def enqueue_all_profiles(self, tab):
+        controls = tab.fetch_monitor
+        self.enqueue(tab, [key for key, video in tab.videos.items() if video.sources], use_profile_sources=True,
+                     batch_root=controls.output_root, batch_quality=controls.quality.currentData())
+
+    def enqueue(self, tab, keys, source="", *, use_profile_sources=False, batch_root="", batch_quality=""):
         if self.closing:
             return
-        eligible = [key for key in keys if key in tab.videos and (tab, key) not in self.running and tab.videos[key].status not in ACTIVE | {"Completed", "Skipped (Exists)"}]
+        eligible = [key for key in keys if key in tab.videos and (tab, key) not in self.running
+                    and tab.videos[key].status not in DOWNLOAD_UNAVAILABLE
+                    and (not source or source in tab.videos[key].sources)]
         if not eligible:
             self.log(f"{tab.platform}: no eligible videos to queue.")
             return
         if not self.pending and not self.running:
             self.batch.clear()
+        settings_by_source = {}
         for key in dict.fromkeys(eligible):
             video = tab.videos[key]
+            job_source = next(iter(video.sources), "") if use_profile_sources else source
+            if job_source not in settings_by_source:
+                settings_by_source[job_source] = (
+                    profile_download_options(self.settings, job_source) if job_source else replace(self.settings)
+                )
+            options = settings_by_source[job_source]
+            if batch_root:
+                options = replace(options, root=batch_root)
+            quality = batch_quality or (options.quality if job_source else tab.quality.currentText())
             token = (tab, key)
-            worker = DownloadWorker(replace(self.settings), replace(video), tab.platform,
-                                    tab.quality.currentText(), tab.clean.isChecked())
+            worker = DownloadWorker(options, replace(video), tab.platform,
+                                    quality, options.prefer_clean if job_source else tab.clean.isChecked(), source=job_source)
             self.pending.append((tab, key, worker))
             self.batch[token] = ("Queued", 0, 0)
             video.status, video.progress, video.speed, video.eta, video.error = "Queued", 0, 0, None, ""
@@ -300,14 +369,14 @@ class MainWindow(QMainWindow):
         self.schedule()
 
     def log(self, message):
-        self.log_drawer.appendPlainText(message)
+        self.activity_log.append(message)
         line = message.splitlines()[0] if message else ""
         self.latest.setText(line[:36] + ("…" if len(line) > 36 else ""))
         self.latest.setToolTip(line)
 
-    def open_folder(self):
+    def open_folder(self, folder=None):
         try:
-            path = Path(self.settings.root).expanduser().resolve()
+            path = Path(folder or self.settings.root).expanduser().resolve()
             path.mkdir(parents=True, exist_ok=True)
             if sys.platform == "win32":
                 os.startfile(str(path))

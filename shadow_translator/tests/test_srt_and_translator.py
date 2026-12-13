@@ -90,7 +90,7 @@ def test_google_routes_variant_and_khmer_response(text, variant, expected):
     result = subprocess.CompletedProcess([], 0, json.dumps("សួស្តី").encode(), b"")
     with patch("app.translator_engine.subprocess.run", return_value=result) as request:
         assert GoogleTranslator(variant).translate(text) == "សួស្តី"
-    assert json.loads(request.call_args.kwargs["input"]) == [expected, text]
+    assert json.loads(request.call_args.kwargs["input"]) == [expected, "km", text]
     assert request.call_args.kwargs["timeout"] == 25
     assert chinese_variant("繁體中文") == "zh-TW"
 
@@ -111,3 +111,21 @@ def test_llm_provider_uses_context_and_local_ollama():
     assert "natural Cambodian Khmer" in arguments["messages"][0]["content"]
     assert arguments["messages"][1] == {"role": "user", "content": "你好"}
     client.close.assert_called_once()
+
+
+def test_google_uses_selected_target_language():
+    result = subprocess.CompletedProcess([], 0, json.dumps("Hello").encode(), b"")
+    with patch("app.translator_engine.subprocess.run", return_value=result) as request:
+        assert GoogleTranslator(source="zh", target="en").translate("你好") == "Hello"
+    assert json.loads(request.call_args.kwargs["input"]) == ["zh-CN", "en", "你好"]
+
+
+def test_provider_rate_limit_uses_longer_retry_intervals():
+    logs = []
+    translator = GoogleTranslator(log=logs.append)
+    with patch.object(translator, "request", side_effect=[
+        RuntimeError("Too many requests"), RuntimeError("HTTP 429"), "Hello",
+    ]), patch.object(translator, "delay") as delay:
+        assert translator.translate("你好") == "Hello"
+    assert [call.args[0] for call in delay.call_args_list] == [10, 30]
+    assert all("Provider rate limit" in message for message in logs)

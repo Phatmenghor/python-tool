@@ -2,15 +2,17 @@
 import json
 import os
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from string import Formatter
 from tempfile import NamedTemporaryFile
 from threading import Lock
 
-DEFAULT_TEMPLATE = "{Platform}/{Creator_Handle}/{Upload_Date}_{Sanitized_Title}_{ID}.{ext}"
+CREATOR_TEMPLATE = "{Platform}/{Creator_Handle}/{Upload_Date}_{Sanitized_Title}_{ID}.{ext}"
+DEFAULT_TEMPLATE = "{Platform}/{Source_Profile}/{Upload_Date}_{Sanitized_Title}_{ID}.{ext}"
+QUALITIES = ["Best Available (4K/1080p)", "1080p MP4", "720p MP4", "Audio Only MP3", "Audio Only M4A"]
 DEFAULT_TABS = ["TikTok", "Instagram", "YouTube", "X / Twitter", "Facebook"]
-FIELDS = {"Platform", "Creator_Handle", "Upload_Date", "Sanitized_Title", "ID", "ext"}
+FIELDS = {"Platform", "Creator_Handle", "Source_Profile", "Upload_Date", "Sanitized_Title", "ID", "ext"}
 BROWSERS = ["None", "Chrome", "Edge", "Brave", "Firefox", "Safari"]
 
 
@@ -39,6 +41,7 @@ def validate_template(template):
 def output_template(root, template, **values):
     validate_template(template)
     fields = {name: sanitize(values.get(name) or "Unknown", 60) for name in FIELDS}
+    fields["Source_Profile"] = sanitize(values.get("Source_Profile") or values.get("Creator_Handle") or "Unknown", 60)
     fields["ext"] = "SHADOWEXTTOKEN"
     parts = [sanitize(part.format_map(fields), 100) for part in template.split("/")[:-1]]
     stem = sanitize(template.split("/")[-1][:-6].format_map(fields), 150)
@@ -63,6 +66,37 @@ class Settings:
     tabs: list = field(default_factory=lambda: DEFAULT_TABS.copy())
     active_tab: int = 0
     preferences: dict = field(default_factory=dict)
+    quality: str = QUALITIES[0]
+    prefer_clean: bool = True
+    profiles: dict = field(default_factory=dict)
+    output_layout_version: int = 1
+
+
+def profile_download_options(settings, source):
+    custom = settings.profiles.get(source)
+    custom = custom if isinstance(custom, dict) else {}
+    root = custom.get("root")
+    template = custom.get("template")
+    quality = custom.get("quality")
+    clean = custom.get("prefer_clean")
+    if isinstance(template, str):
+        try:
+            validate_template(template)
+        except ValueError:
+            template = None
+    return replace(settings, root=root if isinstance(root, str) and root.strip() else settings.root,
+                   template=template if isinstance(template, str) else settings.template,
+                   quality=quality if quality in QUALITIES else settings.quality,
+                   prefer_clean=clean if type(clean) is bool else settings.prefer_clean)
+
+
+def profile_output_folder(settings, platform, profile):
+    folders = settings.template.rsplit("/", 1)[0] if "/" in settings.template else ""
+    names = {name for _, name, _, _ in Formatter().parse(folders) if name}
+    if not names.issubset({"Platform", "Source_Profile"}):
+        return Path(settings.root).expanduser()
+    sample = output_template(settings.root, settings.template, Platform=platform, Source_Profile=profile, ID="preview")
+    return Path(sample.replace("%%", "%")).parent
 
 
 class Config:
@@ -83,6 +117,9 @@ class Config:
         settings.tabs = list(dict.fromkeys(tab.strip() for tab in settings.tabs if isinstance(tab, str) and tab.strip()))
         settings.tabs = settings.tabs or DEFAULT_TABS.copy()
         settings.concurrency = max(1, min(5, settings.concurrency))
+        if raw.get("output_layout_version", 0) == 0 and settings.template == CREATOR_TEMPLATE:
+            settings.template = DEFAULT_TEMPLATE
+        settings.quality = settings.quality if settings.quality in QUALITIES else QUALITIES[0]
         settings.font_size = max(12, min(20, settings.font_size))
         settings.browser = settings.browser if settings.browser in BROWSERS else "None"
         settings.root = settings.root.strip() or Settings().root

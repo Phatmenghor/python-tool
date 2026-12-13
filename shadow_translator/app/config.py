@@ -7,15 +7,17 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
+from .languages import DEFAULT_PAIR, LANGUAGES, narration_voice, review_suffix
+
 VIDEO = {".mp4", ".mkv", ".mov", ".avi", ".webm"}
 AUDIO = {".mp3", ".wav", ".m4a"}
 SUPPORTED = VIDEO | AUDIO | {".srt"}
 MODELS = ("tiny", "base", "small", "medium", "large-v3")
 VOICES = ("km-KH-SreymomNeural", "km-KH-PisethNeural")
 VARIANTS = ("Auto-Detect Chinese", "Simplified Chinese", "Traditional Chinese")
-ENGINES = ("Google Translate (Free)", "OpenAI-Compatible LLM")
+ENGINES = ("Google Translate (Free)", "OpenAI-Compatible LLM", "Offline NLLB (Local Model)")
 FONTS = ("Kantumruy Pro", "Noto Sans Khmer", "Khmer OS", "Khmer Sangam MN", "Leelawadee UI")
-OUTPUT_FOLDER = "translated_khmer"
+OUTPUT_FOLDER = "translated"
 
 
 @dataclass
@@ -46,6 +48,8 @@ class Settings:
     batch: bool = False
     recursive: bool = True
     mirror: bool = True
+    source_language: str = DEFAULT_PAIR[0]
+    target_language: str = DEFAULT_PAIR[1]
     variant: str = VARIANTS[0]
     model: str = "base"
     engine: str = ENGINES[0]
@@ -102,11 +106,16 @@ class Config:
             except ValueError:
                 pass
         for name, choices, default in (
-            ("model", MODELS, "base"), ("engine", ENGINES, ENGINES[0]), ("voice", VOICES, VOICES[0]),
+            ("model", MODELS, "base"), ("engine", ENGINES, ENGINES[0]),
             ("variant", VARIANTS, VARIANTS[0]),
         ):
             if getattr(settings, name) not in choices:
                 setattr(settings, name, default)
+        if settings.source_language not in (*LANGUAGES, "auto"):
+            settings.source_language = DEFAULT_PAIR[0]
+        if settings.target_language not in LANGUAGES:
+            settings.target_language = DEFAULT_PAIR[1]
+        settings.voice = narration_voice(settings)
         return settings
 
     def save(self, settings):
@@ -147,7 +156,7 @@ def scan_inputs(source, *, batch=False, recursive=True, excluded=None):
 
     for folder, directories, names in os.walk(source, onerror=on_error):
         directory = Path(folder)
-        directories[:] = [name for name in directories if recursive and name.casefold() != OUTPUT_FOLDER
+        directories[:] = [name for name in directories if recursive and name.casefold() not in {OUTPUT_FOLDER, "translated_khmer"}
                           and not (directory / name).is_symlink() and (directory / name).resolve() != excluded]
         for name in names:
             path = directory / name
@@ -156,10 +165,12 @@ def scan_inputs(source, *, batch=False, recursive=True, excluded=None):
     return sorted(files, key=lambda item: (item.relative_to(source).as_posix().casefold(), str(item)))
 
 
-def output_base(source, input_root, output_root=None, mirror=True):
+def output_base(source, input_root, output_root=None, mirror=True, pair=DEFAULT_PAIR):
     source = Path(source).resolve()
     input_root = Path(input_root).resolve()
     root = Path(output_root).expanduser().resolve() if output_root else input_root / OUTPUT_FOLDER
+    if not output_root and not root.exists() and (input_root / "translated_khmer").is_dir():
+        root = input_root / "translated_khmer"
     relative = source.relative_to(input_root)
     parents = [portable_component(part) for part in relative.parts[:-1]] if mirror else []
     # Include the input extension and a stable discriminator for flattened subfolders.
@@ -167,14 +178,17 @@ def output_base(source, input_root, output_root=None, mirror=True):
     if not mirror and relative.parent != Path("."):
         name = f"{name}-{path_hash(relative.as_posix())}"
     target = root.joinpath(*parents, name)
-    review = target.with_name(target.name + ".shadow.json")
-    if review.is_file():
+    suffix = review_suffix(pair)
+    artifacts = (suffix, review_suffix(DEFAULT_PAIR), suffix.removesuffix(".json") + ".working.json")
+    for ending in dict.fromkeys(artifacts):
+        review = target.with_name(target.name + ending)
         try:
             owner = json.loads(review.read_text(encoding="utf-8")).get("source")
         except (OSError, ValueError, AttributeError):
-            owner = None
+            continue
         if owner and owner != str(source):
             target = target.with_name(f"{target.name}-{path_hash(str(source))}")
+            break
     if not target.resolve().is_relative_to(root.resolve()):
         raise ValueError("The output path resolves outside the chosen output folder.")
     return target

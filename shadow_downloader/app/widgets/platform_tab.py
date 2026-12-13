@@ -7,13 +7,18 @@ from PySide6.QtCore import QDate, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog,
-    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton, QTableWidget,
+    QAbstractItemView, QApplication, QCheckBox, QDateEdit, QDialog, QDialogButtonBox, QFileDialog,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTableWidget,
     QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from ..platforms import MIXED_PLATFORMS, platform_name
 from ..theme import STATUS_COLORS, progress_bar
+from .fetch_monitor import FetchMonitor
+from .link_export import LinkExportDialog, save_profile_link_folder
+from .profile_view import ProfileView
+from .selector import ActionSelector, ReadableSelector
+from .selection import SelectionHeader, VideoCheckDelegate, selection_icon
 from ..workers import ACTIVE, QUALITIES, export_links, import_links, parse_links, valid_url
 
 ROLE = Qt.ItemDataRole.UserRole
@@ -52,7 +57,12 @@ class VideoTable(QTableWidget):
 class PlatformTab(QWidget):
     fetch_requested = Signal(object, object, object, object)
     download_requested = Signal(object, object)
+    profile_download_requested = Signal(object, object, str)
+    workspace_download_requested = Signal(object)
+    profile_settings_changed = Signal()
+    open_output_requested = Signal(str)
     cancel_requested = Signal(object)
+    cancel_fetch_requested = Signal(object)
     pause_requested = Signal(object, bool)
     log = Signal(str)
 
@@ -64,7 +74,11 @@ class PlatformTab(QWidget):
         self.anchor = None
         self.rendering = False
         self.paused = False
-        self.fetching = False
+        self.profile_views = {}
+        self.profile_refresh = QTimer(self)
+        self.profile_refresh.setSingleShot(True)
+        self.profile_refresh.setInterval(100)
+        self.profile_refresh.timeout.connect(self.refresh_profile_views)
         self.thumbnails = {}
         self.thumbnail_pending = {}
         self.thumbnail_attempted = set()
@@ -100,20 +114,24 @@ class PlatformTab(QWidget):
         self.url.setPlaceholderText("Paste profile, channel, playlist, or video URLs, one per line")
         self.url.setAccessibleName("Profile and video links")
         self.url.setTabChangesFocus(True)
-        self.url.setMaximumHeight(85)
-        self.url.setMinimumHeight(65)
+        self.url.setMinimumHeight(120)
+        self.url.setMaximumHeight(180)
         self.url.textChanged.connect(self.update_link_count)
         form.addWidget(self.url)
         self.link_count = QLabel("0 links")
         url_bar.addWidget(self.link_count, 1)
         self.fetch_button = button("Fetch Links", self.fetch_url, True)
         url_bar.addWidget(self.fetch_button)
+        self.stop_fetch_button = button("Stop Fetch", lambda: self.cancel_fetch_requested.emit(self))
+        self.stop_fetch_button.hide()
+        url_bar.addWidget(self.stop_fetch_button)
+        url_bar.addWidget(button("Preview Links…", self.preview_links))
         url_bar.addWidget(button("Import .txt", self.import_dialog))
-        url_bar.addWidget(button("Export .txt", self.export_dialog))
+        url_bar.addWidget(button("Save Links…", self.export_dialog))
         self.options_button = QToolButton()
-        self.options_button.setText("Date && Quality")
+        self.options_button.setText("Date Filters")
         self.options_button.setCheckable(True)
-        self.options_button.setToolTip("Show date filters and download quality.")
+        self.options_button.setToolTip("Show date filters.")
         url_bar.addWidget(self.options_button)
         form.addLayout(url_bar)
         options_panel = QWidget()
@@ -126,7 +144,7 @@ class PlatformTab(QWidget):
         self.date_enabled = QCheckBox("Filter by Date Range")
         self.from_date = self.date_picker(date.today() - timedelta(days=29))
         self.to_date = self.date_picker(date.today())
-        self.preset = QComboBox()
+        self.preset = ReadableSelector()
         self.preset.addItems(["Date Presets", "All Time", "Last 7 Days", "Last 30 Days", "This Year"])
         self.preset.currentTextChanged.connect(self.apply_preset)
         for widget in (self.date_enabled, QLabel("From"), self.from_date, QLabel("To"), self.to_date, self.preset):
@@ -134,16 +152,21 @@ class PlatformTab(QWidget):
         filters.addStretch()
         self.clean = QCheckBox("Prefer Clean / No-Watermark Source")
         self.clean.setToolTip("Prefer MP4 and native clean streams where available. Public sources may contain a baked-in watermark.")
-        self.quality = QComboBox()
+        self.quality = ReadableSelector()
         self.quality.addItems(QUALITIES)
         options_layout.addLayout(filters)
-        quality_row = QHBoxLayout()
-        quality_row.addWidget(self.clean)
-        quality_row.addStretch()
-        quality_row.addWidget(QLabel("Download quality"))
-        quality_row.addWidget(self.quality)
-        options_layout.addLayout(quality_row)
         layout.addWidget(card)
+        self.fetch_monitor = FetchMonitor(self)
+        self.fetch_monitor.view_requested.connect(self.open_profile_view)
+        self.fetch_monitor.download_all_requested.connect(lambda: self.workspace_download_requested.emit(self))
+        self.fetch_monitor.source_updated.connect(self.show_profile_list)
+        self.fetch_monitor.source_updated.connect(self.schedule_profile_refresh)
+        layout.addWidget(self.fetch_monitor, 1)
+        self.video_panel = QWidget()
+        video_layout = QVBoxLayout(self.video_panel)
+        video_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.video_panel, 1)
+        self.video_panel.hide()
         self.date_enabled.toggled.connect(self.update_dates)
         self.from_date.dateChanged.connect(self.apply_filters)
         self.to_date.dateChanged.connect(self.apply_filters)
@@ -151,34 +174,39 @@ class PlatformTab(QWidget):
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search titles, creators, or URLs")
         self.search.textChanged.connect(self.apply_filters)
-        self.status_filter = QComboBox()
+        self.status_filter = ReadableSelector()
         self.status_filter.addItems(["All", "Selected", "Downloading", "Completed", "Failed"])
         self.status_filter.currentTextChanged.connect(self.apply_filters)
         tools.addWidget(self.search, 1)
         tools.addWidget(self.status_filter)
-        self.platform_filter = QComboBox()
+        self.platform_filter = ReadableSelector()
         self.platform_filter.addItem("Any source")
         self.platform_filter.setAccessibleName("Filter results by source platform")
         self.platform_filter.setVisible(self.platform in MIXED_PLATFORMS)
         self.platform_filter.currentTextChanged.connect(self.apply_filters)
         tools.addWidget(self.platform_filter)
-        self.selection_button = button("Select Listed", self.toggle_list_selection)
-        self.selection_button.setToolTip("Check or uncheck every visible video.")
+        self.selection_button = button("Select All", self.toggle_list_selection)
+        self.selection_button.setObjectName("selection")
+        self.selection_icons = {state: selection_icon(state) for state in Qt.CheckState}
         tools.addWidget(self.selection_button)
-        manage = QToolButton()
-        manage.setText("List Actions")
-        manage.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        list_menu = QMenu(manage)
-        list_menu.addAction("Remove Selected", self.remove_selected)
-        list_menu.addAction("Remove Unchecked", lambda: self.remove_keys(k for k, v in self.videos.items() if not v.checked))
-        list_menu.addAction("Clear List", lambda: self.remove_keys(self.videos))
-        manage.setMenu(list_menu)
-        tools.addWidget(manage)
-        layout.addLayout(tools)
-        self.table = VideoTable(0, 9)
-        self.table.setHorizontalHeaderLabels(["☑", "#", "Video Title", "Upload Date", "Length / Quality", "Views",
-                                             "Status", "Progress", "Actions"])
+        self.list_actions = ActionSelector("List Actions")
+        self.list_actions.add_command("Select All Videos", lambda: self.set_checked(self.videos, True))
+        self.list_actions.add_command("Clear All Selections", lambda: self.set_checked(self.videos, False))
+        self.list_actions.add_command("Download All in Workspace", lambda: self.download_requested.emit(self, list(self.videos)))
+        self.list_actions.add_command("Remove Selected", self.remove_selected)
+        self.list_actions.add_command("Remove Unchecked", lambda: self.remove_keys(k for k, v in self.videos.items() if not v.checked))
+        self.list_actions.add_command("Clear List", lambda: self.remove_keys(self.videos))
+        tools.addWidget(self.list_actions)
+        video_layout.addLayout(tools)
+        self.table = VideoTable(0, 10)
+        self.selection_header = SelectionHeader(self.table)
+        self.table.setHorizontalHeader(self.selection_header)
+        self.table.setItemDelegateForColumn(0, VideoCheckDelegate(self.table))
+        self.table.setMouseTracking(True)
+        self.table.setHorizontalHeaderLabels(["", "#", "Video Title", "Upload Date", "Length / Quality", "Views",
+                                             "Status", "Progress", "Actions", "Source Profile"])
         self.table.horizontalHeaderItem(0).setToolTip("Select or deselect all visible videos")
+        self.table.horizontalHeaderItem(0).setData(Qt.ItemDataRole.AccessibleTextRole, "Select visible videos")
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(True)
         self.table.setShowGrid(False)
@@ -190,13 +218,19 @@ class PlatformTab(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(38)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 38)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        header.moveSection(header.visualIndex(9), 3)
+        header.setSectionResizeMode(9, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(9, 165)
+        self.table.hideColumn(9)
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(7, 155)
         self.table.setSortingEnabled(True)
         self.table.sortItems(1, Qt.SortOrder.AscendingOrder)
-        header.sectionClicked.connect(self.header_clicked)
+        self.selection_header.toggle_requested.connect(self.toggle_list_selection)
         self.table.itemChanged.connect(self.check_changed)
         self.table.remove_requested.connect(self.remove_selected)
         self.table.cellDoubleClicked.connect(lambda row, column: self.show_details(self.row_key(row)) if column == 2 else None)
@@ -206,7 +240,7 @@ class PlatformTab(QWidget):
         self.row_resize.timeout.connect(self.resize_video_rows)
         self.table.viewport_resized.connect(self.row_resize.start)
         header.sectionResized.connect(lambda *_: self.row_resize.start())
-        layout.addWidget(self.table, 1)
+        video_layout.addWidget(self.table, 1)
         actions = QHBoxLayout()
         actions.addWidget(button("Download Selected", lambda: self.request_download(checked=True), True))
         actions.addWidget(button("Download All (Listed)", self.request_download))
@@ -216,8 +250,9 @@ class PlatformTab(QWidget):
         actions.addWidget(button("Retry Failed", lambda: self.request_download(failed=True)))
         actions.addStretch()
         self.count = QLabel()
+        self.count.setObjectName("selectionCount")
         actions.addWidget(self.count)
-        layout.addLayout(actions)
+        video_layout.addLayout(actions)
         self.update_dates()
 
     @staticmethod
@@ -260,7 +295,7 @@ class PlatformTab(QWidget):
     def resize_video_rows(self):
         header = self.table.horizontalHeader()
         other_width = sum(header.sectionSize(column) for column in range(self.table.columnCount()) if column != 2)
-        title_width = max(260, self.table.viewport().width() - other_width)
+        title_width = max(250, self.table.viewport().width() - other_width)
         if header.sectionSize(2) != title_width:
             header.resizeSection(2, title_width)
         self.table.resizeRowsToContents()
@@ -270,6 +305,8 @@ class PlatformTab(QWidget):
         self.link_count.setText(f"{len(links):,} link{'s' if len(links) != 1 else ''}")
 
     def apply_display(self, settings):
+        self.app_settings = settings
+        self.schedule_profile_refresh()
         self.show_thumbnails = settings.show_thumbnails
         self.table.setWordWrap(settings.wrap_titles)
         self.table.setTextElideMode(Qt.TextElideMode.ElideNone if settings.wrap_titles else Qt.TextElideMode.ElideRight)
@@ -279,9 +316,9 @@ class PlatformTab(QWidget):
             self.load_thumbnail(url)
         self.row_resize.start()
 
-    def show_details(self, key):
+    def show_details(self, key, parent=None):
         video = self.videos[key]
-        details = QDialog(self)
+        details = QDialog(parent or self)
         details.setWindowTitle("Video Details")
         details.resize(680, 340)
         layout = QVBoxLayout(details)
@@ -291,11 +328,24 @@ class PlatformTab(QWidget):
             f"{video.title}\n\nPlatform: {platform_name(video.extractor, video.url)}\n"
             f"Creator: {video.creator or '—'}\nUpload date: {video.uploaded or '—'}\n"
             f"Status: {video.status}\n\n{video.url}"
+            + ("\n\nSources:\n" + "\n".join(f"{title} — {url}" for url, title in video.sources.items())
+               if video.sources else "")
             + (f"\n\n{video.error}" if video.error else "")
             + (f"\n\nSaved file: {video.path}" if video.path else "")
         )
         layout.addWidget(content)
-        layout.addWidget(button("Copy Link", lambda: QApplication.clipboard().setText(video.url)))
+        footer = QHBoxLayout()
+        actions = ActionSelector("Video Actions")
+        actions.add_command("Copy Video Link", lambda: QApplication.clipboard().setText(video.url))
+        actions.add_command("Copy Video Title", lambda: QApplication.clipboard().setText(video.title))
+        actions.add_command("Open Saved File", lambda: self.open_file(key))
+        actions.set_command_enabled("Open Saved File", video.path is not None)
+        footer.addWidget(actions)
+        footer.addStretch()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(details.close)
+        footer.addWidget(buttons)
+        layout.addLayout(footer)
         details.exec()
 
     def fetch(self, urls):
@@ -318,21 +368,143 @@ class PlatformTab(QWidget):
                 self.log.emit(str(error))
 
     def export_dialog(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export links", "shadow-links.txt", "Text files (*.txt)")
+        visible = [self.videos[key] for key in self.visible_keys()]
+        selected = [video for video in visible if video.checked]
+        checked = [video for video in self.videos.values() if video.checked]
+        video_scopes = {"Selected visible videos": selected}
+        if len(checked) != len(selected):
+            video_scopes["All checked videos"] = checked
+        video_scopes["Visible results"] = visible
+        video_scopes["All listed videos"] = list(self.videos.values())
+        scopes, groups = {}, {}
+        for name, videos in video_scopes.items():
+            if not videos:
+                continue
+            scopes[name] = [video.url for video in videos]
+            group = {}
+            for video in videos:
+                for source in video.sources or (video.url,):
+                    group.setdefault(source, []).append(video.url)
+            groups[name] = group
+        inputs = [url for url in parse_links(self.url.toPlainText()) if valid_url(url)]
+        if inputs:
+            name = "Input profile and video links"
+            scopes[name] = inputs
+            groups[name] = {url: [url] for url in inputs}
+        self.show_link_export(scopes, groups)
+
+    def show_link_export(self, scopes, groups, parent=None):
+        if not scopes:
+            self.log.emit("Add links or fetch videos before exporting.")
+            return
+        owner = parent or self
+        dialog = LinkExportDialog(scopes, owner, groups=groups)
+        if not dialog.exec():
+            return
+        if not dialog.grouped():
+            self.save_link_export(dialog.links(), dialog.suggested_name(), owner)
+            return
+        path = QFileDialog.getExistingDirectory(owner, "Choose parent folder for profile text files")
         if path:
             try:
-                visible = self.visible_keys()
-                chosen = [key for key in visible if self.videos[key].checked] or visible
-                export_links(Path(path), (self.videos[key].url for key in chosen))
-                self.log.emit(f"Exported {len(chosen)} listing(s) to {path}")
+                files = dialog.files()
+                destination = save_profile_link_folder(Path(path), files)
+                self.log.emit(f"Saved {len(files):,} profile text files to {destination}")
+            except OSError as error:
+                self.log.emit(f"Could not save profile link files: {error}")
+
+    def save_link_export(self, links, filename="shadow-links.txt", parent=None):
+        path, _ = QFileDialog.getSaveFileName(parent or self, "Save links", filename, "Text files (*.txt)")
+        if path:
+            path = Path(path)
+            if path.suffix.lower() != ".txt":
+                path = path.with_name(path.name + ".txt")
+            try:
+                export_links(path, links)
+                self.log.emit(f"Saved {len(links):,} links to {path}")
             except OSError as error:
                 self.log.emit(str(error))
 
+    def open_profile_view(self, url):
+        dialog = self.profile_views.get(url)
+        if dialog is None:
+            dialog = ProfileView(url, self)
+            self.profile_views[url] = dialog
+            dialog.finished.connect(lambda _: self.profile_views.pop(url, None))
+        dialog.refresh()
+        if dialog.isMinimized():
+            dialog.showNormal()
+        else:
+            dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def schedule_profile_refresh(self):
+        if (self.profile_views or self.fetch_monitor.entries) and not self.profile_refresh.isActive():
+            self.profile_refresh.start()
+
+    def refresh_profile_views(self):
+        self.fetch_monitor.update_downloads(self.videos.values())
+        for dialog in self.profile_views.values():
+            dialog.refresh()
+
+    def show_profile_list(self):
+        self.fetch_monitor.show()
+        self.video_panel.hide()
+
+    def update_fetch_source(self, state):
+        self.fetch_monitor.update_source(state)
+
+    def preview_links(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Preview Input Links · Shadow")
+        dialog.resize(760, 490)
+        layout = QVBoxLayout(dialog)
+        editor = QPlainTextEdit(self.url.toPlainText())
+        editor.setAccessibleName("Full input links")
+        layout.addWidget(editor, 1)
+        summary = QLabel()
+        layout.addWidget(summary)
+        def update_count():
+            links = parse_links(editor.toPlainText())
+            valid = sum(valid_url(url) for url in links)
+            summary.setText(f"{valid:,} valid links · {len(links) - valid:,} invalid lines")
+        editor.textChanged.connect(update_count)
+        update_count()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec():
+            self.url.setPlainText(editor.toPlainText())
+
+    @staticmethod
+    def source_item(video):
+        item = SortItem("\n".join(dict.fromkeys(video.sources.values())))
+        item.setData(ROLE + 1, "\n".join(video.sources.values()).casefold())
+        item.setToolTip("<br>".join(f"{escape(title)}<br>{escape(url)}" for url, title in video.sources.items()))
+        return item
+
     def add_video(self, video):
-        if any(other.url == video.url or (video.id and video.extractor and
-                                          (other.extractor.lower(), other.id) == (video.extractor.lower(), video.id))
-               for other in self.videos.values()):
-            return
+        if not video.sources and not self.fetch_monitor.entries:
+            self.fetch_monitor.hide()
+            self.video_panel.show()
+        for key, existing in self.videos.items():
+            same_id = video.id and video.extractor and (existing.extractor.lower(), existing.id) == (
+                video.extractor.lower(), video.id)
+            if existing.url == video.url or same_id:
+                if video.sources and any(existing.sources.get(url) != title for url, title in video.sources.items()):
+                    existing.sources.update(video.sources)
+                    row = next(row for row in range(self.table.rowCount()) if self.row_key(row) == key)
+                    self.table.showColumn(9)
+                    self.table.setItem(row, 9, self.source_item(existing))
+                    self.apply_filters()
+                    self.row_resize.start()
+                return
+        if video.sources and self.table.isColumnHidden(9):
+            self.table.showColumn(9)
+            if self.table.horizontalHeader().sortIndicatorSection() == 1:
+                self.table.sortItems(9, Qt.SortOrder.AscendingOrder)
         key = self.next_key
         self.next_key += 1
         self.videos[key] = video
@@ -387,6 +559,7 @@ class PlatformTab(QWidget):
         if self.show_thumbnails and video.thumbnail in self.thumbnails:
             title.setIcon(self.thumbnails[video.thumbnail])
         self.table.setItem(row, 2, title)
+        self.table.setItem(row, 9, self.source_item(video))
         duration = int(video.duration or 0)
         time = f"{duration // 3600}:{duration // 60 % 60:02d}:{duration % 60:02d}" if duration else "—"
         for col, label, sort_value in (
@@ -410,17 +583,13 @@ class PlatformTab(QWidget):
         actions = QHBoxLayout(container)
         actions.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         actions.setContentsMargins(4, 0, 4, 0)
-        menu_button = QToolButton()
-        menu_button.setText("Actions")
+        menu_button = ActionSelector("Actions")
         menu_button.setAccessibleName(f"Actions for {video.title}")
-        menu_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu = QMenu(menu_button)
-        menu.addAction("Video Details", lambda: self.show_details(key))
-        menu.addAction("Copy Link", lambda: QApplication.clipboard().setText(video.url))
-        menu.addAction("Open File", lambda: self.open_file(key))
-        menu.addAction("Retry", lambda: self.download_requested.emit(self, [key]))
-        menu.addAction("Remove", lambda: self.remove_keys([key]))
-        menu_button.setMenu(menu)
+        menu_button.add_command("Video Details", lambda: self.show_details(key))
+        menu_button.add_command("Copy Link", lambda: QApplication.clipboard().setText(video.url))
+        menu_button.add_command("Open File", lambda: self.open_file(key))
+        menu_button.add_command("Retry", lambda: self.download_requested.emit(self, [key]))
+        menu_button.add_command("Remove", lambda: self.remove_keys([key]))
         actions.addWidget(menu_button)
         self.table.setCellWidget(row, 8, container)
         self.update_row(key)
@@ -441,7 +610,7 @@ class PlatformTab(QWidget):
             return
         status = self.table.item(row, 6)
         bar = self.table.cellWidget(row, 7).layout().itemAt(0).widget()
-        controls = self.table.cellWidget(row, 8).findChild(QToolButton).menu().actions()
+        controls = self.table.cellWidget(row, 8).findChild(ActionSelector)
         status.setForeground(QColor(STATUS_COLORS.get(video.status, "#edf0f7")))
         status.setToolTip(video.error or video.status)
         status.setText(video.status)
@@ -451,9 +620,9 @@ class PlatformTab(QWidget):
         eta = f" · ETA {int(video.eta)}s" if video.eta is not None else ""
         bar.setFormat(f"%p%{rate}{eta}")
         bar.setToolTip(bar.text())
-        controls[2].setEnabled(video.path is not None)
-        controls[3].setEnabled(video.status in {"Failed", "Cancelled"})
-        controls[4].setEnabled(video.status not in ACTIVE)
+        controls.set_command_enabled("Open File", video.path is not None)
+        controls.set_command_enabled("Retry", video.status in {"Failed", "Cancelled"})
+        controls.set_command_enabled("Remove", video.status not in ACTIVE)
         if not self.rendering:
             self.apply_filters()
 
@@ -478,16 +647,29 @@ class PlatformTab(QWidget):
                               or video.status == selected)
             name = platform_name(video.extractor, video.url)
             matches_platform = platform == 0 or self.platform_filter.currentText() == name
+            labels = " ".join(video.sources.values())
             match = (matches_date and matches_status and matches_platform and
-                     query in f"{video.title} {video.creator} {video.url} {name}".casefold())
+                     query in f"{video.title} {video.creator} {video.url} {name} {labels}".casefold())
             self.table.setRowHidden(row, not match)
             count += bool(match)
-        self.count.setText(f"{count:,} listed / {len(self.videos):,} total")
         visible = self.visible_keys()
+        checked = sum(self.videos[key].checked for key in visible)
+        total_checked = sum(video.checked for video in self.videos.values())
+        state = Qt.CheckState.Unchecked
+        if checked:
+            state = Qt.CheckState.Checked if checked == count else Qt.CheckState.PartiallyChecked
+        self.selection_header.update_selection(state, bool(visible))
         self.selection_button.setEnabled(bool(visible))
-        self.selection_button.setText(
-            "Deselect Listed" if visible and all(self.videos[key].checked for key in visible) else "Select Listed"
-        )
+        self.selection_button.setIcon(self.selection_icons[state])
+        scope = "All" if count == len(self.videos) else "Listed"
+        action = "Deselect" if state == Qt.CheckState.Checked else "Select"
+        self.selection_button.setText(f"{action} {scope}")
+        self.selection_button.setToolTip(f"{action} every visible video")
+        count_text = f"{checked:,} selected · {count:,} listed / {len(self.videos):,} total"
+        if total_checked != checked:
+            count_text += f" · {total_checked - checked:,} hidden selected"
+        self.count.setText(count_text)
+        self.schedule_profile_refresh()
 
     def check_changed(self, item):
         if self.rendering or item.column() != 0:
@@ -501,10 +683,6 @@ class PlatformTab(QWidget):
             keys = visible[left:right + 1]
         self.anchor = key
         self.set_checked(keys, checked)
-
-    def header_clicked(self, column):
-        if column == 0:
-            self.toggle_list_selection()
 
     def toggle_list_selection(self):
         keys = self.visible_keys()

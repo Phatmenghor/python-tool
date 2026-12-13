@@ -23,6 +23,7 @@ class ScanWorker(QThread):
 
 class FileWorker(QThread):
     progress = Signal(str, int)
+    activity = Signal(str, int, int)
     diagnostic = Signal(str)
     metadata = Signal(object)
     succeeded = Signal(object)
@@ -38,7 +39,7 @@ class FileWorker(QThread):
     def run(self):
         try:
             pipeline = Pipeline(self.settings, self.api_key, self.control,
-                                self.progress.emit, self.diagnostic.emit, self.whisper, self.metadata.emit)
+                                self.progress.emit, self.diagnostic.emit, self.whisper, self.metadata.emit, self.activity.emit)
             self.succeeded.emit(pipeline.run(self.source, self.base, self.edited))
         except Cancelled:
             self.cancelled.emit()

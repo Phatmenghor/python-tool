@@ -1,6 +1,6 @@
 """Single-file and folder workflows, queue controls, and subtitle review."""
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import json
 import os
@@ -9,18 +9,24 @@ import subprocess
 import sys
 import time
 
-from PySide6.QtCore import QByteArray, QTimer, Qt
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtCore import QByteArray, QSignalBlocker, QTimer, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QStackedWidget,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QStackedWidget,
     QTabWidget, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .config import Config, OUTPUT_FOLDER, SUPPORTED, VARIANTS, output_base, scan_inputs
+from .languages import LANGUAGES
 from .media_pipeline import Whisper
 from .srt_utils import load_project, project_path, save_project
 from .theme import QSS, STAGE_COLORS, button, muted
+from .widgets.activity_log import ActivityLog
+from .widgets.job_monitor import JobMonitor
+from .widgets.progress import SmoothProgress, format_elapsed, step_index
+from .widgets.selection import SelectionHeader, VideoCheckDelegate
+from .widgets.selector import ActionSelector, ReadableSelector
 from .widgets.settings_dialog import SettingsDialog, combo
 from .widgets.subtitle_editor import SubtitleEditor
 from .workers import FileWorker, ScanWorker
@@ -28,6 +34,15 @@ from .workers import FileWorker, ScanWorker
 ROLE = Qt.ItemDataRole.UserRole
 TERMINAL = {"Completed", "Failed", "Cancelled"}
 INPUT_FILTER = "Supported files (" + " ".join("*" + extension for extension in sorted(SUPPORTED)) + ");;All files (*)"
+
+
+class QueueTable(QTableWidget):
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            self.window().remove_selected()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
 
 
 @dataclass
@@ -42,6 +57,14 @@ class Job:
     review: Path | None = None
     error: str = ""
     edits: list | None = None
+    pair: tuple[str, str] | None = None
+    detail: str = ""
+    waiting: bool = False
+    paused: bool = False
+    elapsed: float = 0.0
+    last_step: int | None = None
+    steps: set = field(default_factory=set)
+    notes: deque = field(default_factory=lambda: deque(maxlen=400))
 
 
 class MainWindow(QMainWindow):
@@ -51,6 +74,7 @@ class MainWindow(QMainWindow):
         self.settings = self.config.load()
         self.api_key = ""
         self.jobs = {}
+        self.job_monitors = {}
         self.next_id = 0
         self.pending = deque()
         self.batch = {}
@@ -58,12 +82,17 @@ class MainWindow(QMainWindow):
         self.scanner = None
         self.current_id = None
         self.started = 0.0
+        self.clock = QTimer(self)
+        self.clock.setInterval(1000)
+        self.clock.timeout.connect(self.refresh_elapsed)
         self.paused = False
         self.closing = False
         self.whisper = Whisper()
-        self.setWindowTitle("Shadow Translator (Chinese → Khmer)")
+        self.can_render = bool(shutil.which("ffmpeg"))
+        self.setWindowTitle("Shadow Translator")
         self.resize(1310, 820)
-        self.setMinimumSize(1040, 600)
+        self.setMinimumSize(960, 620)
+        self.setAcceptDrops(True)
         self.setStyleSheet(QSS)
         self.build()
         if self.settings.geometry:
@@ -79,10 +108,9 @@ class MainWindow(QMainWindow):
         name = QLabel("Shadow Translator")
         name.setObjectName("brand")
         headline.addWidget(name)
-        headline.addWidget(muted("Chinese → Khmer  ·  ភាសាខ្មែរ"))
         headline.addStretch()
-        headline.addWidget(muted("FFmpeg ready" if shutil.which("ffmpeg") and shutil.which("ffprobe") else "FFmpeg unavailable"))
-        self.settings_button = button("Settings & Subtitle Style", self.edit_settings)
+        headline.addWidget(muted("Video exports ready" if self.can_render else "Subtitle mode · FFmpeg needed for video exports"))
+        self.settings_button = button("Settings && Subtitle Style", self.edit_settings)
         headline.addWidget(self.settings_button)
         outer.addLayout(headline)
         self.tabs = QTabWidget()
@@ -99,11 +127,29 @@ class MainWindow(QMainWindow):
             toolbar.addWidget(control)
         toolbar.addStretch()
         self.queue_count = muted()
+        self.queue_count.setObjectName("queueSummary")
         toolbar.addWidget(self.queue_count)
         page.addLayout(toolbar)
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["☑", "#", "File Name", "Duration / Size",
-                                             "Current Stage", "Progress / ETA", "Actions"])
+        filters = QHBoxLayout()
+        self.queue_search = QLineEdit()
+        self.queue_search.setPlaceholderText("Search filenames or paths")
+        self.queue_search.textChanged.connect(self.refresh_queue_filters)
+        filters.addWidget(self.queue_search, 1)
+        self.queue_status = ReadableSelector()
+        self.queue_status.setAccessibleName("Filter queue status")
+        self.queue_status.addItems(["All Files", "Ready", "Queued", "In Progress", "Completed", "Failed", "Cancelled"])
+        self.queue_status.currentTextChanged.connect(self.refresh_queue_filters)
+        filters.addWidget(self.queue_status)
+        self.select_button = button("Select Listed", self.toggle_checked)
+        filters.addWidget(self.select_button)
+        page.addLayout(filters)
+        self.table = QueueTable(0, 7)
+        self.selection_header = SelectionHeader(self.table)
+        self.table.setHorizontalHeader(self.selection_header)
+        self.table.setItemDelegateForColumn(0, VideoCheckDelegate(self.table))
+        self.table.setMouseTracking(True)
+        self.table.setHorizontalHeaderLabels(["", "#", "File Name", "Duration / Size",
+                                             "Current Stage", "Progress / Time", "Actions"])
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -115,11 +161,18 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(5, 160)
-        header.sectionClicked.connect(self.header_clicked)
-        for key in ("Delete", "Backspace"):
-            shortcut = QShortcut(QKeySequence(key), self.table)
-            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            shortcut.activated.connect(self.remove_selected)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 38)
+        self.selection_header.toggle_requested.connect(self.toggle_checked)
+        self.table.itemChanged.connect(lambda item: self.update_footer() if item.column() == 0 else None)
+        self.table.cellDoubleClicked.connect(self.preview_row)
+        self.table.currentCellChanged.connect(lambda *_: self.refresh_output_preview())
+        self.table.setWordWrap(True)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        header.sectionResized.connect(lambda column, *_: self.table.resizeRowsToContents() if column == 2 else None)
+        self.empty_queue = muted("Drop supported files here or choose Add Files.")
+        self.empty_queue.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        page.addWidget(self.empty_queue)
         page.addWidget(self.table, 1)
         self.tabs.addTab(batch_page, "Translation Queue")
         self.editor = SubtitleEditor()
@@ -137,17 +190,12 @@ class MainWindow(QMainWindow):
         self.stage = muted("Ready")
         actions.addWidget(self.stage)
         outer.addLayout(actions)
-        self.activity = QPlainTextEdit()
-        self.activity.setMaximumBlockCount(1200)
-        self.activity.setReadOnly(True)
-        self.activity.setMaximumHeight(150)
-        self.activity.hide()
-        outer.addWidget(self.activity)
+        self.activity = ActivityLog(self)
         footer = QHBoxLayout()
-        footer.addWidget(button("Activity Log", lambda: self.activity.setVisible(self.activity.isHidden())))
+        footer.addWidget(button("Activity Log", self.activity.open_window))
         self.summary = muted()
         footer.addWidget(self.summary)
-        self.overall = QProgressBar()
+        self.overall = SmoothProgress()
         footer.addWidget(self.overall, 1)
         self.last_log = muted()
         self.last_log.setMaximumWidth(300)
@@ -156,7 +204,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(base)
 
     def input_panel(self):
-        panel = QGroupBox("Input & output")
+        panel = QGroupBox("Input && Output")
         layout = QGridLayout(panel)
         self.mode = combo(["Single File", "Full Folder / Batch"], "Full Folder / Batch" if self.settings.batch else "Single File")
         self.mode.setAccessibleName("Input mode")
@@ -183,6 +231,8 @@ class MainWindow(QMainWindow):
         self.mirror.setChecked(self.settings.mirror)
         self.output_path = QLineEdit(self.settings.output_folder)
         self.output_path.setReadOnly(True)
+        self.output_path.textChanged.connect(self.refresh_output_preview)
+        self.mirror.toggled.connect(self.refresh_output_preview)
         self.output_path.setPlaceholderText("Default: translated_khmer inside the input folder")
         layout.addWidget(self.mode, 0, 0)
         layout.addWidget(self.input_stack, 0, 1, 1, 3)
@@ -196,32 +246,101 @@ class MainWindow(QMainWindow):
         folder_controls.addWidget(button("Use Default", self.output_path.clear))
         layout.addLayout(folder_controls, 2, 3)
         layout.addWidget(button("Open Output Folder", self.open_output_root), 2, 4)
+        self.output_preview = muted()
+        self.output_preview.setWordWrap(True)
+        self.output_preview.setTextFormat(Qt.TextFormat.PlainText)
+        self.output_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.output_preview, 3, 1, 1, 4)
         layout.setColumnStretch(1, 1)
         self.switch_mode(self.mode.currentIndex())
         return panel
 
     def options_panel(self):
-        panel = QGroupBox("Translation & exports")
+        panel = QGroupBox("Translation && Exports")
         layout = QGridLayout(panel)
+        self.source_language = ReadableSelector()
+        self.source_language.setAccessibleName("Source language")
+        self.source_language.addItem("Auto-detect", "auto")
+        self.target_language = ReadableSelector()
+        self.target_language.setAccessibleName("Target language")
+        for code, (name, _, _) in LANGUAGES.items():
+            self.source_language.addItem(name, code)
+            self.target_language.addItem(name, code)
+        self.source_language.setCurrentIndex(self.source_language.findData(self.settings.source_language))
+        self.target_language.setCurrentIndex(self.target_language.findData(self.settings.target_language))
+        layout.addWidget(QLabel("Source language"), 0, 0)
+        layout.addWidget(self.source_language, 0, 1)
+        layout.addWidget(QLabel("Target language"), 0, 2)
+        layout.addWidget(self.target_language, 0, 3)
         self.variant = combo(VARIANTS, self.settings.variant)
-        self.variant.setItemText(0, "Auto-Detect Chinese (Simplified & Traditional)")
-        self.variant.setItemText(1, "Simplified Chinese (简体中文)")
-        self.variant.setItemText(2, "Traditional Chinese (繁體中文)")
+        self.variant_label = QLabel("Chinese script")
+        self.advanced_options = QWidget()
+        advanced = QGridLayout(self.advanced_options)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.addWidget(self.variant_label, 0, 0)
+        advanced.addWidget(self.variant, 0, 1, 1, 2)
         self.model_summary = muted(f"Whisper {self.settings.model}  ·  {self.settings.engine}")
-        layout.addWidget(QLabel("Chinese variant"), 0, 0)
-        layout.addWidget(self.variant, 0, 1, 1, 2)
-        layout.addWidget(self.model_summary, 0, 3)
+        self.model_summary.setWordWrap(True)
+        advanced.addWidget(self.model_summary, 1, 0, 1, 3)
+        self.export_preset = ReadableSelector()
+        self.export_preset.setAccessibleName("Export preset")
+        self.export_preset.addItems(["Subtitles Only", "Custom Exports"])
+        if self.can_render:
+            self.export_preset.addItems(["Subtitled Video", "Voiceover"])
+        layout.addWidget(QLabel("Export"), 1, 0)
+        layout.addWidget(self.export_preset, 1, 1, 1, 2)
+        advanced_button = QToolButton()
+        advanced_button.setText("Advanced Options")
+        advanced_button.setCheckable(True)
+        advanced_button.toggled.connect(self.advanced_options.setVisible)
+        layout.addWidget(advanced_button, 1, 3)
+        layout.addWidget(self.advanced_options, 2, 0, 1, 4)
+        self.advanced_options.hide()
         self.output_options = {}
         options = [
-            ("hard", "Khmer Hard-Sub MP4"), ("khmer", "Khmer .km.srt"), ("bilingual", "Bilingual .zh-km.srt"),
-            ("soft", "Khmer Soft-Sub MP4"), ("chinese", "Chinese .zh.srt"), ("dubbing", "Khmer AI Voice Dubbing"),
+            ("hard", "Burned-in Subtitle MP4"), ("khmer", "Translated SRT"), ("bilingual", "Bilingual SRT"),
+            ("soft", "Selectable Subtitle MP4"), ("chinese", "Source SRT"), ("dubbing", "Voiceover Audio or Video"),
         ]
         for index, (key, title) in enumerate(options):
             checkbox = QCheckBox(title)
-            checkbox.setChecked(getattr(self.settings, key))
+            available = self.can_render or key not in {"hard", "soft", "dubbing"}
+            checkbox.setChecked(available and getattr(self.settings, key))
+            checkbox.setVisible(available)
+            checkbox.setEnabled(available)
             self.output_options[key] = checkbox
-            layout.addWidget(checkbox, 1 + index // 3, index % 3)
+            advanced.addWidget(checkbox, 2 + index // 3, index % 3)
+            checkbox.toggled.connect(self.sync_export_preset)
+        if not any(box.isChecked() for box in self.output_options.values()):
+            self.apply_export_preset("Subtitles Only")
+        self.export_preset.currentTextChanged.connect(self.apply_export_preset)
+        self.sync_export_preset()
+        self.source_language.currentIndexChanged.connect(self.update_language_controls)
+        self.update_language_controls()
         return panel
+
+    def update_language_controls(self, *_):
+        chinese = self.source_language.currentData() == "zh"
+        self.variant.setVisible(chinese)
+        self.variant_label.setVisible(chinese)
+
+    export_presets = {
+        "Subtitles Only": {"khmer", "bilingual"},
+        "Subtitled Video": {"hard", "khmer", "bilingual"},
+        "Voiceover": {"dubbing", "khmer", "bilingual"},
+    }
+
+    def apply_export_preset(self, name):
+        enabled = self.export_presets.get(name)
+        if enabled is not None:
+            for key, checkbox in self.output_options.items():
+                with QSignalBlocker(checkbox):
+                    checkbox.setChecked(key in enabled)
+
+    def sync_export_preset(self, *_):
+        enabled = {key for key, control in self.output_options.items() if control.isChecked()}
+        name = next((name for name, values in self.export_presets.items() if values == enabled), "Custom Exports")
+        with QSignalBlocker(self.export_preset):
+            self.export_preset.setCurrentText(name)
 
     def switch_mode(self, index):
         self.input_stack.setCurrentIndex(index)
@@ -243,9 +362,14 @@ class MainWindow(QMainWindow):
         self.settings.recursive = self.recursive.isChecked()
         self.settings.mirror = self.mirror.isChecked()
         self.settings.variant = VARIANTS[self.variant.currentIndex()]
+        self.settings.source_language, self.settings.target_language = self.current_pair()
+
         self.settings.geometry = bytes(self.saveGeometry().toBase64()).decode("ascii")
         for name, control in self.output_options.items():
             setattr(self.settings, name, control.isChecked())
+
+    def current_pair(self):
+        return self.source_language.currentData(), self.target_language.currentData()
 
     def persist(self):
         self.sync_settings()
@@ -377,24 +501,22 @@ class MainWindow(QMainWindow):
             item = QTableWidgetItem(value)
             self.table.setItem(row, column, item)
         self.table.item(row, 2).setToolTip(str(job.source))
-        self.table.setCellWidget(row, 5, QProgressBar())
-        actions = QWidget()
-        row_layout = QHBoxLayout(actions)
-        row_layout.setContentsMargins(3, 0, 3, 0)
-        row_layout.setSpacing(2)
-        for label, name, callback in (
-            ("Review", "Preview / Edit Subtitles", lambda: self.open_review(key)),
-            ("✕", "Remove", lambda: self.remove_keys([key])),
-            ("Output", "Open Output", lambda: self.open_job_output(key)),
-            ("Retry", "Retry", lambda: self.start(keys=[key], failed_only=True)),
-        ):
-            tool = QToolButton()
-            tool.setText(label)
-            tool.setToolTip(name)
-            tool.setAccessibleName(name)
-            tool.clicked.connect(lambda _checked, run=callback: run())
-            row_layout.addWidget(tool)
-        self.table.setCellWidget(row, 6, actions)
+        self.table.setCellWidget(row, 5, SmoothProgress())
+        actions = ActionSelector("File Actions")
+        actions.setAccessibleName(f"Actions for {job.source.name}")
+        actions.add_command("Review Subtitles", lambda: self.open_review(key))
+        actions.add_command("Open Output Folder", lambda: self.open_job_output(key))
+        actions.add_command("Retry This File", lambda: self.start(keys=[key], failed_only=True))
+        actions.add_command("Remove This File", lambda: self.remove_keys([key]))
+        controls = QWidget()
+        tools = QHBoxLayout(controls)
+        tools.setContentsMargins(4, 0, 4, 0)
+        view = button("View", lambda: self.open_monitor(key))
+        view.setAccessibleName(f"View monitor for {job.source.name}")
+        tools.addWidget(view)
+        tools.addWidget(actions)
+        self.table.setCellWidget(row, 6, controls)
+        self.table.resizeRowToContents(row)
         self.update_row(key, row)
 
     def row_key(self, row):
@@ -406,36 +528,87 @@ class MainWindow(QMainWindow):
         if row is None:
             return
         job = self.jobs[key]
-        elapsed = max(0, time.monotonic() - self.started) if key == self.current_id else 0
-        eta = int(elapsed * (100 - job.progress) / job.progress) if elapsed and 0 < job.progress < 100 else None
         duration = f"{int(job.duration) // 60}:{int(job.duration) % 60:02d}  ·  " if job.duration else ""
         self.table.item(row, 3).setText(f"{duration}{job.size / 1_048_576:.2f} MiB")
         stage = self.table.item(row, 4)
-        stage.setText(job.state)
+        stage.setText("Paused" if job.paused else job.state)
         stage.setForeground(QColor(STAGE_COLORS.get(job.state, "#edf0f7")))
-        stage.setToolTip(job.error or job.state)
+        stage.setToolTip(job.error or job.detail or job.state)
         progress = self.table.cellWidget(row, 5)
         progress.setValue(job.progress)
-        progress.setFormat(f"%p%  ·  ETA {eta}s" if eta is not None and job.state not in TERMINAL else "%p%")
-        controls = self.table.cellWidget(row, 6).findChildren(QToolButton)
-        controls[0].setEnabled(key != self.current_id)
-        controls[1].setEnabled(key != self.current_id)
-        controls[2].setEnabled(job.base is not None)
-        controls[3].setEnabled(job.state in {"Failed", "Cancelled"} and key != self.current_id)
+        active = key == self.current_id and job.state not in TERMINAL
+        progress.setFormat(f"%p%  ·  {format_elapsed(job.elapsed)}" if active else "%p%")
+        controls = self.table.cellWidget(row, 6).findChild(ActionSelector)
+        controls.set_command_enabled("Review Subtitles", key != self.current_id)
+        controls.set_command_enabled("Remove This File", key != self.current_id)
+        controls.set_command_enabled("Open Output Folder", job.base is not None)
+        controls.set_command_enabled("Retry This File", job.state in {"Failed", "Cancelled"} and key != self.current_id)
+        self.apply_queue_row_filter(row)
+        if key in self.job_monitors:
+            self.job_monitors[key].refresh()
 
-    def header_clicked(self, column):
-        if column == 0:
-            items = [self.table.item(row, 0) for row in range(self.table.rowCount())]
-            state = Qt.CheckState.Unchecked if all(item.checkState() == Qt.CheckState.Checked for item in items) else Qt.CheckState.Checked
+    def open_monitor(self, key):
+        dialog = self.job_monitors.get(key)
+        if dialog is None:
+            dialog = JobMonitor(self.jobs[key], self)
+            self.job_monitors[key] = dialog
+            dialog.finished.connect(lambda _: self.job_monitors.pop(key, None))
+        dialog.showNormal()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def preview_row(self, row, column):
+        if column == 2 and self.row_key(row) != self.current_id:
+            self.open_review(self.row_key(row))
+
+    def apply_queue_row_filter(self, row):
+        job = self.jobs[self.row_key(row)]
+        query = self.queue_search.text().strip().casefold()
+        status = self.queue_status.currentText()
+        match = status == "All Files" or status == job.state or (
+            status == "In Progress" and job.state not in TERMINAL | {"Queued", "Ready"}
+        )
+        self.table.setRowHidden(row, not (match and query in str(job.source).casefold()))
+
+    def refresh_queue_filters(self, *_):
+        for row in range(self.table.rowCount()):
+            self.apply_queue_row_filter(row)
+        self.update_footer()
+
+    def visible_rows(self):
+        return [row for row in range(self.table.rowCount()) if not self.table.isRowHidden(row)]
+
+    def toggle_checked(self):
+        items = [self.table.item(row, 0) for row in self.visible_rows()]
+        state = (Qt.CheckState.Unchecked if all(item.checkState() == Qt.CheckState.Checked for item in items)
+                 else Qt.CheckState.Checked)
+        with QSignalBlocker(self.table):
             for item in items:
                 item.setCheckState(state)
+        self.update_footer()
 
     def checked_keys(self):
-        return [self.row_key(row) for row in range(self.table.rowCount())
+        return [self.row_key(row) for row in self.visible_rows()
                 if self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
 
+    def refresh_output_preview(self, *_):
+        if not hasattr(self, "table"):
+            return
+        row = self.table.currentRow()
+        job = self.jobs.get(self.row_key(row)) if row >= 0 and self.table.item(row, 0) else next(iter(self.jobs.values()), None)
+        try:
+            if job is None:
+                root = self.output_path.text().strip() or str(Path(self.input_start()) / OUTPUT_FOLDER)
+            else:
+                root = str(output_base(job.source, job.root, self.output_path.text().strip() or None,
+                                       self.mirror.isChecked(), self.current_pair()).parent)
+            self.output_preview.setText(f"Output preview: {root}")
+        except (ValueError, OSError) as error:
+            self.output_preview.setText(str(error))
+
     def remove_selected(self):
-        selected = [self.row_key(index.row()) for index in self.table.selectionModel().selectedRows()]
+        selected = [self.row_key(index.row()) for index in self.table.selectionModel().selectedRows()
+                    if not self.table.isRowHidden(index.row())]
         self.remove_keys(selected or self.checked_keys())
 
     def remove_keys(self, keys):
@@ -450,6 +623,8 @@ class MainWindow(QMainWindow):
         for row in reversed(range(self.table.rowCount())):
             key = self.row_key(row)
             if key in keys:
+                if key in self.job_monitors:
+                    self.job_monitors[key].close()
                 del self.jobs[key]
                 self.batch.pop(key, None)
                 self.table.removeRow(row)
@@ -469,20 +644,46 @@ class MainWindow(QMainWindow):
         allowed = {"Failed", "Cancelled"} if failed_only else {"Ready", "Failed", "Cancelled"}
         if edited is not None:
             allowed.add("Completed")
-        selected = [key for key in keys if key != self.current_id and self.jobs[key].state in allowed]
+        pair = self.current_pair()
+        selected = [key for key in keys if key != self.current_id and (
+            self.jobs[key].state in allowed
+            or (not failed_only and self.jobs[key].state == "Completed" and self.jobs[key].pair != pair)
+        )]
+        if edited is None and self.editor.dirty and any(self.jobs[key] is self.editor.job for key in selected):
+            self.log("Save the open subtitle edits before translating that file again.")
+            return
         if not selected:
             self.log("There are no eligible files to process.")
             return
         if not self.pending and self.worker is None:
             self.batch.clear()
-        snapshot = replace(self.settings, style=replace(self.settings.style))
         for key in selected:
             job = self.jobs[key]
+            job_pair = job.pair if job.pair and (edited is not None or failed_only) else pair
+            snapshot = replace(self.settings, style=replace(self.settings.style),
+                               source_language=job_pair[0], target_language=job_pair[1])
+            if job.pair != job_pair:
+                job.edits = None
+                job.progress = 0
+            job.pair = job_pair
+            if edited is None and self.editor.job is job:
+                self.editor.populate(None, [])
             if edited is not None:
                 job.edits = edited
             elif job.state == "Ready":
                 job.edits = None
+            elif job.progress >= 72 and job.edits is None and job.review and job.review.is_file():
+                try:
+                    job.edits = load_project(job.review, job.source)
+                    self.log(f"{job.source.name} · Reusing the saved subtitles")
+                except (ValueError, OSError, TypeError):
+                    job.edits = None
             job.state, job.progress, job.error = "Queued", 0, ""
+            job.detail, job.waiting, job.paused, job.elapsed = "", False, False, 0
+            job.last_step = None
+            job.steps.clear()
+            job.notes.clear()
+            job.notes.append("Queued")
             self.pending.append((key, snapshot, self.api_key))
             self.batch[key] = ("Queued", 0)
             self.update_row(key)
@@ -497,8 +698,8 @@ class MainWindow(QMainWindow):
             key, settings, secret = self.pending.popleft()
             job = self.jobs[key]
             try:
-                job.base = output_base(job.source, job.root, settings.output_folder or None, settings.mirror)
-                job.review = project_path(job.base)
+                job.base = output_base(job.source, job.root, settings.output_folder or None, settings.mirror, job.pair)
+                job.review = project_path(job.base, job.pair or self.current_pair())
             except (ValueError, OSError) as error:
                 self.record(key, "Failed", 0, str(error))
                 continue
@@ -506,12 +707,14 @@ class MainWindow(QMainWindow):
             self.started = time.monotonic()
             self.worker = FileWorker(job.source, job.base, settings, secret, job.edits, self.whisper, self)
             self.worker.progress.connect(self.on_progress)
+            self.worker.activity.connect(self.on_activity)
             self.worker.metadata.connect(self.metadata)
-            self.worker.diagnostic.connect(self.log)
+            self.worker.diagnostic.connect(self.log_job)
             self.worker.succeeded.connect(self.on_success)
             self.worker.failed.connect(self.on_failure)
             self.worker.cancelled.connect(self.on_cancelled)
             self.worker.finished.connect(self.worker_finished)
+            self.clock.start()
             self.worker.start()
             self.update_row(key)
             break
@@ -524,6 +727,16 @@ class MainWindow(QMainWindow):
 
     def record(self, key, state, percent, error=""):
         job = self.jobs[key]
+        if job.state != state:
+            job.notes.append(f"{state} · {percent}%")
+        step = step_index(state)
+        if step is not None:
+            job.last_step = step
+            job.steps.add(step)
+        if state in TERMINAL:
+            if key == self.current_id:
+                self.refresh_elapsed()
+            job.paused, job.waiting = False, False
         job.state, job.progress, job.error = state, percent, error
         self.batch[key] = (state, percent)
         self.update_row(key)
@@ -533,23 +746,44 @@ class MainWindow(QMainWindow):
         if self.current_id is not None:
             self.record(self.current_id, stage, percent)
 
+    def on_activity(self, label, done, total):
+        if self.current_id is None:
+            return
+        job = self.jobs[self.current_id]
+        job.detail = f"{label} · {min(done, total):,}/{total:,}" if total > 0 else label
+        job.waiting = total <= 0
+        self.update_row(self.current_id)
+
+    def refresh_elapsed(self):
+        if self.current_id is not None:
+            job = self.jobs[self.current_id]
+            if not job.paused and job.state not in TERMINAL:
+                job.elapsed = time.monotonic() - self.started
+            self.update_row(self.current_id)
+
     def on_success(self, result):
         key = self.current_id
         job = self.jobs[key]
         job.review, job.edits = result.review, None
+        if self.editor.job is job and not self.editor.dirty and job.review.is_file():
+            try:
+                self.editor.populate(job, load_project(job.review, job.source))
+            except (ValueError, OSError, TypeError) as error:
+                self.log(f"Could not refresh the subtitle review: {error}")
         self.record(key, "Completed", 100)
-        self.log(f"{job.source.name} · {len(result.files)} export(s)")
+        self.log_job(f"{len(result.files)} export(s) saved")
 
     def on_failure(self, message):
         job = self.jobs[self.current_id]
         self.record(self.current_id, "Failed", job.progress, message)
-        self.log(f"{job.source.name}: {message}")
+        self.log_job(message)
 
     def on_cancelled(self):
         job = self.jobs[self.current_id]
         self.record(self.current_id, "Cancelled", job.progress)
 
     def worker_finished(self):
+        self.clock.stop()
         key = self.current_id
         self.worker.deleteLater()
         self.worker, self.current_id = None, None
@@ -563,7 +797,14 @@ class MainWindow(QMainWindow):
         self.paused = not self.paused
         self.pause_button.setText("Resume" if self.paused else "Pause")
         if self.worker is not None:
+            job = self.jobs[self.current_id]
+            if self.paused:
+                job.elapsed = time.monotonic() - self.started
+            else:
+                self.started = time.monotonic() - job.elapsed
+            job.paused = self.paused
             self.worker.control.pause(self.paused)
+            self.update_row(self.current_id)
         self.schedule()
 
     def cancel_all(self):
@@ -577,8 +818,9 @@ class MainWindow(QMainWindow):
         self.update_footer()
 
     def expected_review(self, job):
+        pair = job.pair or self.current_pair()
         return job.review or project_path(output_base(job.source, job.root, self.output_path.text() or None,
-                                                      self.mirror.isChecked()))
+                                                      self.mirror.isChecked(), pair), pair)
 
     def open_review(self, key):
         job = self.jobs[key]
@@ -598,6 +840,7 @@ class MainWindow(QMainWindow):
             self.log(f"Could not open subtitle review: {error}")
             return
         job.review = review
+        job.pair = job.pair or self.current_pair()
         self.editor.populate(job, cues)
         self.tabs.setCurrentWidget(self.editor)
 
@@ -627,8 +870,21 @@ class MainWindow(QMainWindow):
         if job.base:
             self.open_directory(job.base.parent)
 
+    def log_job(self, message):
+        if self.current_id is None:
+            self.log(message)
+            return
+        job = self.jobs[self.current_id]
+        job.notes.append(message)
+        if message.startswith(("Provider rate limit", "Translation request failed")):
+            job.detail, job.waiting = message, True
+        monitor = self.job_monitors.get(self.current_id)
+        if monitor is not None:
+            monitor.refresh()
+        self.log(f"{job.source.name} · {message}")
+
     def log(self, message):
-        self.activity.appendPlainText(message)
+        self.activity.append(message)
         first = message.splitlines()[0] if message else ""
         self.last_log.setText(first[:43] + ("…" if len(first) > 43 else ""))
         self.last_log.setToolTip(first)
@@ -636,17 +892,50 @@ class MainWindow(QMainWindow):
     def update_footer(self):
         count = len(self.batch)
         completed = sum(stage == "Completed" for stage, _ in self.batch.values())
-        value = sum(100 if stage in TERMINAL else percent for stage, percent in self.batch.values())
-        self.overall.setValue(round(value / count) if count else 0)
-        self.summary.setText(f"{completed} / {count} completed")
-        self.queue_count.setText(f"{len(self.jobs)} file(s)")
+        value = sum(100 if stage == "Completed" else 0 if stage in TERMINAL else percent
+                    for stage, percent in self.batch.values())
+        self.overall.setValue(value // count if count else 0)
+        failed = sum(stage == "Failed" for stage, _ in self.batch.values())
+        cancelled = sum(stage == "Cancelled" for stage, _ in self.batch.values())
+        self.summary.setText(f"{completed} / {count} completed · {failed} failed · {cancelled} cancelled")
+        visible = len(self.visible_rows())
+        checked = len(self.checked_keys())
+        state = Qt.CheckState.Unchecked
+        if checked:
+            state = Qt.CheckState.Checked if checked == visible else Qt.CheckState.PartiallyChecked
+        self.selection_header.update_selection(state, bool(visible))
+        self.select_button.setText("Deselect Listed" if state == Qt.CheckState.Checked else "Select Listed")
+        self.select_button.setEnabled(bool(visible))
+        self.queue_count.setText(f"{checked:,} checked · {visible:,} listed / {len(self.jobs):,} total")
+        self.empty_queue.setVisible(not visible)
+        self.empty_queue.setText("No files match the current filters." if self.jobs else "Drop supported files here or choose Add Files.")
+        self.refresh_output_preview()
         busy = bool(self.worker or self.pending)
         stage = "Paused" if self.paused else self.jobs[self.current_id].state if self.current_id is not None else (
             "Scanning folder…" if self.scanner is not None else "Ready")
         self.stage.setText(stage)
         self.pause_button.setEnabled(busy)
         self.cancel_button.setEnabled(busy)
-        self.start_button.setEnabled(bool(self.jobs) and not self.closing)
+        self.start_button.setEnabled(bool(checked) and not self.closing)
+
+    def dragEnterEvent(self, event):
+        if any(url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in SUPPORTED
+               for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        added = False
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                try:
+                    source, = scan_inputs(url.toLocalFile())
+                except (ValueError, OSError):
+                    continue
+                self.add_sources(source.parent, [source])
+                added = True
+        if added:
+            self.tabs.setCurrentIndex(0)
+            event.acceptProposedAction()
 
     def closeEvent(self, event):
         if not self.closing and self.editor.dirty:

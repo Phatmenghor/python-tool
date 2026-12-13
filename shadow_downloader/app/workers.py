@@ -1,21 +1,22 @@
 """yt-dlp integration and cooperative background tasks."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 import re
 import shutil
 from threading import Condition
+from time import monotonic
 from urllib.parse import urlsplit
 
 import yt_dlp
 from PySide6.QtCore import QObject, QRunnable, Signal
 
-from .config import output_template
-from .platforms import MIXED_PLATFORMS, platform_name
+from .config import QUALITIES, output_template
+from .platforms import MIXED_PLATFORMS, platform_name, source_profile_name
 
-QUALITIES = ["Best Available (4K/1080p)", "1080p MP4", "720p MP4", "Audio Only MP3", "Audio Only M4A"]
 ACTIVE = {"Queued", "Downloading", "Merging"}
 TERMINAL = {"Completed", "Skipped (Exists)", "Failed", "Cancelled"}
+DOWNLOAD_UNAVAILABLE = ACTIVE | {"Completed", "Skipped (Exists)"}
 
 
 def valid_url(value):
@@ -27,8 +28,14 @@ def valid_url(value):
 
 
 def parse_links(text):
-    return list(dict.fromkeys(line.strip() for line in text.splitlines()
-                              if line.strip() and not line.lstrip().startswith("#")))
+    links = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        markdown = re.fullmatch(r"\[[^\n]*?\]\(\s*(https?://[^\s]+)\s*\)", line, re.IGNORECASE)
+        links.append(markdown[1] if markdown else line)
+    return list(dict.fromkeys(links))
 
 
 def clipboard_links(text):
@@ -83,6 +90,7 @@ class Video:
     eta: float | None = None
     path: Path | None = None
     error: str = ""
+    sources: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_info(cls, info, fallback):
@@ -124,6 +132,7 @@ class TaskControl:
 
 class Events(QObject):
     video = Signal(object)
+    fetch_update = Signal(object)
     progress = Signal(str, int, float, object)
     result = Signal(str, object, str)
     log = Signal(str)
@@ -203,28 +212,59 @@ class Worker(QRunnable):
             self.events.done.emit()
 
 
+@dataclass(frozen=True)
+class FetchProgress:
+    url: str
+    title: str = ""
+    status: str = "Waiting"
+    scanned: int = 0
+    found: int = 0
+    total: int | None = None
+    error: str = ""
+
+
 class FetchWorker(Worker):
     def __init__(self, settings, urls, start=None, end=None):
         super().__init__(settings)
         self.urls, self.start, self.end = urls, start, end
+        self.source = None
+        self.last_report = 0.0
+
+    def report(self, **changes):
+        self.source = replace(self.source, **changes)
+        self.last_report = monotonic()
+        self.events.fetch_update.emit(self.source)
 
     def execute(self):
         base = options(self.settings, self.events)
         listing = fetch_options(self.start, self.end)
         for url in self.urls:
             self.control.checkpoint()
+            self.source = FetchProgress(url)
+            self.report(status="Fetching")
             if not valid_url(url):
-                self.events.log.emit(f"Ignored invalid HTTP(S) URL: {url}")
+                self.report(status="Failed", error="Enter a valid HTTP(S) URL.")
                 continue
             try:
                 with yt_dlp.YoutubeDL(base | listing) as flat, yt_dlp.YoutubeDL(base | {"noplaylist": True}) as detail:
                     info = flat.extract_info(url, download=False)
+                    self.control.checkpoint()
                     if info:
+                        title = info.get("title") or info.get("channel") or info.get("uploader") or url
+                        count = info.get("playlist_count") if "entries" in info else 1
+                        known_total = count if type(count) is int and count > 0 else None
+                        self.report(title=title, total=known_total)
                         self.emit_entries(info, url, detail)
+                    self.control.checkpoint()
+                self.report(status="Finished")
             except Cancelled:
+                self.report(status="Cancelled")
                 raise
             except Exception as error:
+                self.report(status="Failed", error=str(error))
                 self.events.log.emit(f"{url}: {error}")
+            finally:
+                self.source = None
 
     def emit_entries(self, info, fallback, detail, depth=0):
         self.control.checkpoint()
@@ -241,6 +281,10 @@ class FetchWorker(Worker):
                         if ordered_uploads and self.start and uploaded and uploaded < self.start:
                             break
             return
+        if self.source is not None:
+            self.source = replace(self.source, scanned=self.source.scanned + 1)
+            if monotonic() - self.last_report >= 0.15:
+                self.report()
         video = Video.from_info(info, fallback)
         if info.get("_type") in {"url", "url_transparent"} and video.url != fallback:
             # Flat records often omit dates, dimensions and view counts.
@@ -250,13 +294,21 @@ class FetchWorker(Worker):
                     full = detail.extract_info(video.url, download=False, ie_key=info.get("ie_key"))
                     if full and "entries" not in full:
                         video = Video.from_info(info | {k: v for k, v in full.items() if v is not None}, video.url)
+                except Cancelled:
+                    raise
                 except Exception as error:
                     self.events.log.emit(f"Metadata unavailable for {video.url}: {error}")
+        self.control.checkpoint()
         if self.start and (not video.uploaded or video.uploaded < self.start):
             return video.uploaded
         if self.end and (not video.uploaded or video.uploaded > self.end):
             return video.uploaded
         if video.id or video.url != fallback or info.get("webpage_url"):
+            if self.source is not None:
+                video.sources[self.source.url] = self.source.title or self.source.url
+                self.source = replace(self.source, found=self.source.found + 1)
+                if monotonic() - self.last_report >= 0.15:
+                    self.report()
             self.events.video.emit(video)
         return video.uploaded
 
@@ -267,10 +319,11 @@ _active_keys = set()
 
 
 class DownloadWorker(Worker):
-    def __init__(self, settings, video, platform, quality, clean, control=None):
+    def __init__(self, settings, video, platform, quality, clean, control=None, *, source=""):
         super().__init__(settings, control)
         self.video, self.platform, self.quality, self.clean = video, platform, quality, clean
         self.final_path = None
+        self.source = source
 
     def progress(self, info):
         self.control.checkpoint()
@@ -323,13 +376,16 @@ class DownloadWorker(Worker):
                 opts["download_archive"] = str(archive)
             metadata = Video.from_info(info, self.video.url)
             platform = (platform_name(metadata.extractor, metadata.url)
-                        if self.platform in MIXED_PLATFORMS else self.platform)
+                        if self.source or self.platform in MIXED_PLATFORMS else self.platform)
+            creator = metadata.creator or self.video.creator
+            source = self.source or next(iter(self.video.sources), "")
+            profile = source_profile_name(source, self.video.sources.get(source) or creator) if source else creator
             if self.clean and metadata.extractor.lower() in {"tiktok", "douyin"} and not self.quality.startswith("Audio"):
                 # Native extractors rank clean playback formats above watermarked download formats.
                 opts["format_sort"] = ["hasvid", "preference", "res", "fps"]
             opts["outtmpl"] = {"default": output_template(
                 root, self.settings.template, Platform=platform,
-                Creator_Handle=metadata.creator or self.video.creator,
+                Creator_Handle=creator, Source_Profile=profile,
                 Upload_Date=metadata.uploaded or self.video.uploaded,
                 Sanitized_Title=metadata.title, ID=metadata.id or self.video.id)}
             with yt_dlp.YoutubeDL(opts) as engine:

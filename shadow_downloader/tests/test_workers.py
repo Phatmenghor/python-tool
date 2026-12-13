@@ -80,9 +80,12 @@ def test_download_hooks_final_path_and_native_preference(tmp_path):
             path.touch()
             opts["post_hooks"][0](path)
         assert "preference" in opts["format_sort"]
+        assert opts["outtmpl"]["default"] == str(tmp_path / "TikTok" / "source_profile"
+                                                  / "Unknown_Clip_123.%(ext)s")
         return engine(extract_info=save, in_download_archive=lambda _: False)
 
-    worker = DownloadWorker(settings, video, "TikTok", "Best Available (4K/1080p)", True)
+    worker = DownloadWorker(settings, video, "TikTok", "Best Available (4K/1080p)", True,
+                            source="https://www.tiktok.com/@source_profile")
     reports, results = [], []
     worker.events.progress.connect(lambda *args: reports.append(args))
     worker.events.result.connect(lambda *args: results.append(args))
@@ -171,3 +174,35 @@ def test_browser_profile_option_uses_named_browser_profile(config):
     assert options(settings, Events())["cookiesfrombrowser"] == ("chrome", "Profile 2")
     settings.browser = "None"
     assert "cookiesfrombrowser" not in options(settings, Events())
+
+
+def test_fetch_progress_tracks_sources_and_continues_after_failure(config):
+    first = "https://youtube.com/@first"
+    second = "https://vimeo.com/channels/second"
+    first_engine = engine(extract_info=lambda *_a, **_kw: {
+        "title": "First profile",
+        "playlist_count": 2,
+        "entries": [
+            {"id": "one", "webpage_url": "https://youtube.com/watch?v=one", "upload_date": "20260101"},
+            {"id": "two", "webpage_url": "https://youtube.com/watch?v=two", "upload_date": "20200101"},
+        ],
+    })
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("Profile unavailable")
+
+    failed_engine = engine(extract_info=unavailable)
+    worker = FetchWorker(config.load(), [first, second], date(2025, 1, 1))
+    progress, videos = [], []
+    worker.events.fetch_update.connect(progress.append)
+    worker.events.video.connect(videos.append)
+    with patch("app.workers.yt_dlp.YoutubeDL", side_effect=[first_engine, engine(), failed_engine, engine()]):
+        worker.run()
+
+    snapshots = {state.url: state for state in progress}
+    assert (snapshots[first].status, snapshots[first].scanned, snapshots[first].found, snapshots[first].total) == (
+        "Finished", 2, 1, 2,
+    )
+    assert snapshots[second].status == "Failed"
+    assert snapshots[second].error == "Profile unavailable"
+    assert videos[0].sources == {first: "First profile"}

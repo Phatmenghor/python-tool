@@ -1,4 +1,5 @@
 from datetime import date
+from pathlib import Path
 from unittest.mock import patch
 
 from PySide6.QtCore import QDate
@@ -29,7 +30,8 @@ def test_txt_buttons(window, qtbot, tmp_path):
     assert emitted.args[1] == ["https://vimeo.com/123", "https://youtube.com/@creator"]
     tab.add_video(Video("https://vimeo.com/123", "One", "1"))
     tab.add_video(Video("https://vimeo.com/456", "Two", "2", checked=False))
-    with patch("app.widgets.platform_tab.QFileDialog.getSaveFileName", return_value=(str(destination), "")):
+    with patch("app.widgets.platform_tab.QFileDialog.getSaveFileName", return_value=(str(destination), "")), \
+            patch("app.widgets.platform_tab.LinkExportDialog.exec", return_value=1):
         tab.export_dialog()
     assert import_links(destination) == ["https://vimeo.com/123"]
 
@@ -108,3 +110,113 @@ def test_clipboard_ignores_comments_and_does_not_guess_from_lookalike_host():
     links = clipboard_links("# https://tiktok.com/@excluded\nTikTok? https://tiktok.com.example.org/video.")
     assert links == ["https://tiktok.com.example.org/video"]
     assert workspace_for_links(links) == "All Platforms"
+
+
+def test_save_links_dialog_exports_input_profiles_only(window, qtbot, tmp_path):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    tab = window.tabs.currentWidget()
+    profile = "https://www.tiktok.com/@example"
+    tab.url.setPlainText(f"{profile}\n{profile}\nnot a link")
+    tab.add_video(Video("https://vimeo.com/123", "Fetched video", "123"))
+    destination = tmp_path / "later"
+
+    def choose_input_links():
+        dialog = QApplication.activeModalWidget()
+        dialog.scope.setCurrentText("Input profile and video links")
+        assert dialog.preview.toPlainText() == profile
+        dialog.save.click()
+
+    QTimer.singleShot(0, choose_input_links)
+    with patch("app.widgets.platform_tab.QFileDialog.getSaveFileName", return_value=(str(destination), "")):
+        tab.export_dialog()
+    assert (tmp_path / "later.txt").read_text(encoding="utf-8") == profile + "\n"
+
+
+def test_output_settings_preview_matches_selected_layout(window, tmp_path):
+    from app.widgets.settings_dialog import SettingsDialog
+
+    dialog = SettingsDialog(window.settings, window)
+    dialog.root.setText(str(tmp_path))
+    dialog.layout_choice.setCurrentText("One download folder")
+    assert dialog.preview.text() == str(tmp_path / "Example Video_12345.mp4")
+    dialog.layout_choice.setCurrentText("Platform folders")
+    assert dialog.preview.text() == str(tmp_path / "TikTok" / "Example Video_12345.mp4")
+    dialog.template.setText("../{ID}.{ext}")
+    assert dialog.layout_choice.currentText() == "Custom template"
+    assert "relative template" in dialog.preview.text()
+
+
+def test_save_multiple_markdown_profile_links_once(window, tmp_path):
+    tab = window.tabs.currentWidget()
+    first = "https://www.tiktok.com/@masha_gen_alpha"
+    second = "https://www.tiktok.com/@masha_gen_alphasave"
+    tab.url.setPlainText(f"[{first}]({first})\n\n{first}\n[{first}]({first})\n\n[{second}]({second})")
+    destination = tmp_path / "profiles.txt"
+    with patch("app.widgets.platform_tab.LinkExportDialog.exec", return_value=1), \
+            patch("app.widgets.platform_tab.QFileDialog.getSaveFileName", return_value=(str(destination), "")):
+        tab.export_dialog()
+    assert destination.read_text(encoding="utf-8") == f"{first}\n{second}\n"
+    assert import_links(destination) == [first, second]
+
+
+def test_profile_preview_shows_submitted_handle(window, tmp_path):
+    from app.widgets.settings_dialog import SettingsDialog
+
+    window.settings.root = str(tmp_path)
+    dialog = SettingsDialog(window.settings, window, source="https://www.tiktok.com/@masha_gen_alpha")
+    assert Path(dialog.preview.text()).parent == tmp_path / "TikTok" / "masha_gen_alpha"
+
+
+def test_save_links_creates_one_named_file_for_each_profile(window, tmp_path):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from app.widgets.link_export import PER_PROFILE
+
+    tab = window.tabs.currentWidget()
+    first = "https://www.tiktok.com/@masha_gen_alpha"
+    second = "https://www.tiktok.com/@masha_gen_alphasave"
+    tab.url.setPlainText(f"{first}\n{second}\n{first}")
+    previews = []
+
+    def choose_folder_layout():
+        dialog = QApplication.activeModalWidget()
+        dialog.layout_choice.setCurrentText(PER_PROFILE)
+        previews.append(dialog.preview.toPlainText())
+        dialog.save.click()
+
+    QTimer.singleShot(0, choose_folder_layout)
+    with patch("app.widgets.platform_tab.QFileDialog.getExistingDirectory", return_value=str(tmp_path)):
+        tab.export_dialog()
+    folder, = tmp_path.glob("Shadow Links *")
+    assert folder.name.startswith("Shadow Links ")
+    assert {entry.name for entry in folder.iterdir()} == {"masha_gen_alpha.txt", "masha_gen_alphasave.txt"}
+    assert (folder / "masha_gen_alpha.txt").read_text() == first + "\n"
+    assert (folder / "masha_gen_alphasave.txt").read_text() == second + "\n"
+    assert "masha_gen_alpha.txt" in previews[0]
+
+
+def test_profile_link_names_do_not_overwrite_on_case_insensitive_volumes():
+    from app.widgets.link_export import profile_link_files
+
+    first = "https://example.com/@Profile"
+    second = "https://example.org/@profile"
+    assert profile_link_files({first: [first], second: [second]}) == {
+        "Profile.txt": [first], "profile-2.txt": [second],
+    }
+
+
+def test_download_settings_wrap_long_paths_at_narrow_width(window, qtbot, tmp_path):
+    from app.widgets.settings_dialog import SettingsDialog
+
+    dialog = SettingsDialog(window.settings, window)
+    qtbot.addWidget(dialog)
+    path = str(tmp_path / ("a-long-profile-folder-" * 8))
+    dialog.resize(420, 590)
+    dialog.root.setText(path)
+    dialog.show()
+    qtbot.waitUntil(lambda: dialog.root.height() > 34)
+    assert dialog.root.text() == path
+    assert path in dialog.preview.text()

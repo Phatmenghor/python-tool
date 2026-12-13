@@ -6,6 +6,8 @@ import re
 
 from .config import Style, write_json
 
+from .languages import DEFAULT_PAIR, review_suffix
+
 TIME = re.compile(r"(\d{2,}):([0-5]\d):([0-5]\d)[,.](\d{3})")
 
 
@@ -78,8 +80,8 @@ def write_srt(path, cues, mode):
     Path(path).write_text(srt_text(cues, mode), encoding="utf-8", newline="\n")
 
 
-def project_path(base):
-    return base.with_name(base.name + ".shadow.json")
+def project_path(base, pair=DEFAULT_PAIR):
+    return base.with_name(base.name + review_suffix(pair))
 
 
 def save_project(path, source, cues, words=()):

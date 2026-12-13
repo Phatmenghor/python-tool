@@ -35,7 +35,7 @@ def test_output_mirror_and_flat_collision(tmp_path):
     first = root / "A" / "intro.mp4"
     second = root / "B" / "intro.mp4"
     assert output_base(first, root, target) == target / "A" / "intro.mp4"
-    assert output_base(first, root) == root / "translated_khmer" / "A" / "intro.mp4"
+    assert output_base(first, root) == root / "translated" / "A" / "intro.mp4"
     flat = output_base(first, root, target, mirror=False)
     assert flat.parent == target
     assert flat != output_base(second, root, target, mirror=False)
@@ -83,3 +83,16 @@ def test_config_persistence(config):
     assert "api_key" not in Path(config.path).read_text(encoding="utf-8")
     config.path.write_text("{bad json", encoding="utf-8")
     assert config.load().model == "base"
+
+
+def test_output_mapping_reserves_existing_nondefault_language_review(tmp_path):
+    from app.srt_utils import Cue, project_path, save_project
+
+    first = tmp_path / "first" / "clip.srt"
+    second = tmp_path / "second" / "clip.srt"
+    output = tmp_path / "exports"
+    pair = ("zh", "en")
+    base = output_base(first, first.parent, output, pair=pair)
+    save_project(project_path(base, pair), first, [Cue(0, 1, "你", "Hello")])
+    assert output_base(second, second.parent, output, pair=pair) != base
+    assert output_base(first, first.parent, output, pair=pair) == base

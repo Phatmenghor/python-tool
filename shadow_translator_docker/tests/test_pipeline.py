@@ -160,7 +160,7 @@ def test_narration_cache_reuses_audio_after_a_retry(tmp_path, monkeypatch):
         second = speech_clip("សួស្តី", "km-KH-SreymomNeural", tmp_path, Control(), emitted.append, 2)
     assert first == second
     assert len(calls) == 2
-    assert "Retrying in 2s" in emitted[0]
+    assert "Retrying in 1s" in emitted[0]
 
 
 def test_resolve_voice_profile_character_presets():

@@ -94,14 +94,14 @@ class VoiceoverUnavailable(RuntimeError):
     """The speech service did not produce a usable clip."""
 
 
-def _fetch_single_voice(text, voice, cache, temporary, control, log, cue_number, *, rate="+0%", pitch="+0Hz"):
+def _fetch_single_voice(text, voice, cache, temporary, control, log, cue_number, *, rate="+0%", pitch="+0Hz", voice_strikes=None):
     cache_tag = f"{voice}\0{text}" if (rate, pitch) == ("+0%", "+0Hz") else f"{voice}\0{rate}\0{pitch}\0{text}"
     key = sha256(cache_tag.encode("utf-8")).hexdigest()
     path = cache / f"{key}.mp3"
     if path.is_file() and path.stat().st_size > 0:
         return path
 
-    for attempt, delay in enumerate((2, 6, 0), 1):
+    for attempt, delay in enumerate((1, 0), 1):
         control.checkpoint()
         with NamedTemporaryFile(dir=cache, suffix=".mp3", delete=False) as handle:
             pending = Path(handle.name)
@@ -116,6 +116,8 @@ def _fetch_single_voice(text, voice, cache, temporary, control, log, cue_number,
             return path
         except Exception as error:
             control.checkpoint()
+            if voice_strikes is not None:
+                voice_strikes[voice] = voice_strikes.get(voice, 0) + 1
             if not delay:
                 raise VoiceoverUnavailable(f"Edge speech did not return audio for cue #{cue_number} with {voice} after {attempt} attempts.") from error
             log(f"Voiceover cue #{cue_number}: no audio yet with {voice}. Retrying in {delay}s.")
@@ -126,7 +128,7 @@ def _fetch_single_voice(text, voice, cache, temporary, control, log, cue_number,
             pending.unlink(missing_ok=True)
 
 
-def speech_clip(text, voice, temporary, control, log, cue_number, *, rate="+0%", pitch="+0Hz", demoted_voices=None):
+def speech_clip(text, voice, temporary, control, log, cue_number, *, rate="+0%", pitch="+0Hz", demoted_voices=None, voice_strikes=None):
     cache = Path(os.getenv("SHADOW_NARRATION_CACHE", "/data/narration"))
     try:
         cache.mkdir(parents=True, exist_ok=True)
@@ -141,13 +143,19 @@ def speech_clip(text, voice, temporary, control, log, cue_number, *, rate="+0%",
     last_error = None
     for index, candidate in enumerate(candidates):
         try:
-            return _fetch_single_voice(text, candidate, cache, temporary, control, log, cue_number, rate=rate, pitch=pitch)
+            return _fetch_single_voice(
+                text, candidate, cache, temporary, control, log, cue_number,
+                rate=rate, pitch=pitch, voice_strikes=voice_strikes,
+            )
         except VoiceoverUnavailable as error:
             last_error = error
             if demoted_voices is not None:
                 demoted_voices.add(candidate)
             if index + 1 < len(candidates):
                 log(f"Voice {candidate} unavailable for cue #{cue_number}; falling back to {candidates[index + 1]}.")
+        finally:
+            if demoted_voices is not None and voice_strikes is not None and voice_strikes.get(candidate, 0) >= 2:
+                demoted_voices.add(candidate)
     if voice.startswith("km-") and _offline_khmer_tts_available():
         key = sha256(f"offline-khm\0{OFFLINE_KHMER_TTS_MODEL}\0{text}".encode("utf-8")).hexdigest()
         wav_path = cache / f"{key}.wav"
@@ -176,6 +184,7 @@ def build_narration(cues, info, voice, temporary, ffmpeg, control, update):
     samples = round(duration * SAMPLE_RATE)
     raw, wav = temporary / "timeline.pcm", temporary / "narration.wav"
     demoted_voices = set()
+    voice_strikes = {}
     with raw.open("w+b") as timeline:
         timeline.truncate(samples * 2)
         for index, cue in enumerate(cues):
@@ -188,7 +197,7 @@ def build_narration(cues, info, voice, temporary, ffmpeg, control, update):
                 continue
             cue_voice, cue_rate, cue_pitch = resolve_voice_profile(voice, getattr(cue, "speaker", ""))
             mp3 = speech_clip(cue.khmer, cue_voice, temporary, control, ffmpeg.log, index + 1,
-                              rate=cue_rate, pitch=cue_pitch, demoted_voices=demoted_voices)
+                              rate=cue_rate, pitch=cue_pitch, demoted_voices=demoted_voices, voice_strikes=voice_strikes)
             clip = temporary / "cue.wav"
             control.checkpoint()
             decode = ["-loglevel", "error", "-i", str(mp3), "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le"]

@@ -1,0 +1,21 @@
+services:
+  app:
+    environment:
+      SHADOW_OFFLINE_KHMER_TTS: "1"
+      SHADOW_OFFLINE_KHMER_TTS_MODEL: ${SHADOW_OFFLINE_KHMER_TTS_MODEL:-facebook/mms-tts-khm}
+      HF_HOME: /data/hf_cache
+    volumes:
+      - hf_cache:/data/hf_cache
+
+  khmer-tts-init:
+    image: shadow_translator_docker-app:latest
+    environment:
+      SHADOW_OFFLINE_KHMER_TTS_MODEL: ${SHADOW_OFFLINE_KHMER_TTS_MODEL:-facebook/mms-tts-khm}
+      HF_HOME: /data/hf_cache
+    volumes:
+      - hf_cache:/data/hf_cache
+    command: ["python", "scripts/cache_khmer_tts.py"]
+    restart: "no"
+
+volumes:
+  hf_cache:

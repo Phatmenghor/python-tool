@@ -17,6 +17,7 @@ class Cue:
     end: int
     chinese: str
     khmer: str = ""
+    speaker: str = ""
 
 
 def parse_time(value):

@@ -11,20 +11,79 @@ import wave
 from .languages import LANGUAGES
 
 SAMPLE_RATE = 24_000
+OFFLINE_KHMER_TTS_MODEL = os.getenv("SHADOW_OFFLINE_KHMER_TTS_MODEL", "facebook/mms-tts-khm")
+
+CHARACTER_PRESETS = {
+    "narrator": (None, "+0%", "+0Hz"),
+    "male": ("male", "+0%", "+0Hz"),
+    "old_man": ("male", "-8%", "-18Hz"),
+    "young_man": ("male", "+5%", "+14Hz"),
+    "female": ("female", "+0%", "+0Hz"),
+    "young_woman": ("female", "+6%", "+18Hz"),
+    "child": ("female", "+8%", "+35Hz"),
+}
 
 
-def _alternate_voices(voice):
+def _language_voices(voice):
     for _, _, voices in LANGUAGES.values():
         if voice in voices:
-            return tuple(v for v in voices if v != voice)
+            return voices
     return ()
 
 
-def speak(text, voice, path):
+def _alternate_voices(voice):
+    voices = _language_voices(voice)
+    return tuple(v for v in voices if v != voice)
+
+
+def resolve_voice_profile(default_voice, speaker=""):
+    """Map a character role/speaker preset to (voice, rate, pitch)."""
+    key = (speaker or "").strip().casefold().replace(" ", "_").replace("-", "_")
+    preset = CHARACTER_PRESETS.get(key)
+    if not preset:
+        return default_voice, "+0%", "+0Hz"
+    slot, rate, pitch = preset
+    voices = _language_voices(default_voice)
+    if slot == "female" and voices:
+        return voices[0], rate, pitch
+    if slot == "male" and len(voices) > 1:
+        return voices[1], rate, pitch
+    return default_voice, rate, pitch
+
+
+def _offline_khmer_tts_available():
+    if not os.getenv("SHADOW_OFFLINE_KHMER_TTS", "1").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
+    try:
+        import torch  # noqa: F401
+        from transformers import AutoTokenizer, VitsModel  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def offline_khmer_speak(text, path):
+    """Synthesize Khmer speech locally using cached facebook/mms-tts-khm."""
+    import torch
+    from transformers import AutoTokenizer, VitsModel
+
+    tokenizer = AutoTokenizer.from_pretrained(OFFLINE_KHMER_TTS_MODEL, local_files_only=True)
+    model = VitsModel.from_pretrained(OFFLINE_KHMER_TTS_MODEL, local_files_only=True)
+    inputs = tokenizer(text, return_tensors="pt")
+    with torch.no_grad():
+        waveform = model(**inputs).waveform.squeeze().cpu().numpy()
+    rate = int(getattr(model.config, "sampling_rate", 16_000))
+    pcm = array("h", (max(-32768, min(32767, round(float(sample) * 32767))) for sample in waveform))
+    with wave.open(str(path), "wb") as output:
+        output.setparams((1, 2, rate, len(pcm), "NONE", "not compressed"))
+        output.writeframes(pcm.tobytes())
+
+
+def speak(text, voice, path, *, rate="+0%", pitch="+0Hz"):
     import edge_tts
 
     async def render():
-        service = edge_tts.Communicate(text, voice, connect_timeout=10, receive_timeout=20)
+        service = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, connect_timeout=10, receive_timeout=20)
         await asyncio.wait_for(service.save(str(path)), timeout=45)
 
     asyncio.run(render())
@@ -35,8 +94,9 @@ class VoiceoverUnavailable(RuntimeError):
     """The speech service did not produce a usable clip."""
 
 
-def _fetch_single_voice(text, voice, cache, temporary, control, log, cue_number):
-    key = sha256(f"{voice}\0{text}".encode("utf-8")).hexdigest()
+def _fetch_single_voice(text, voice, cache, temporary, control, log, cue_number, *, rate="+0%", pitch="+0Hz"):
+    cache_tag = f"{voice}\0{text}" if (rate, pitch) == ("+0%", "+0Hz") else f"{voice}\0{rate}\0{pitch}\0{text}"
+    key = sha256(cache_tag.encode("utf-8")).hexdigest()
     path = cache / f"{key}.mp3"
     if path.is_file() and path.stat().st_size > 0:
         return path
@@ -46,7 +106,10 @@ def _fetch_single_voice(text, voice, cache, temporary, control, log, cue_number)
         with NamedTemporaryFile(dir=cache, suffix=".mp3", delete=False) as handle:
             pending = Path(handle.name)
         try:
-            speak(text, voice, pending)
+            if (rate, pitch) == ("+0%", "+0Hz"):
+                speak(text, voice, pending)
+            else:
+                speak(text, voice, pending, rate=rate, pitch=pitch)
             if pending.stat().st_size == 0:
                 raise RuntimeError("No audio received.")
             pending.replace(path)
@@ -63,7 +126,7 @@ def _fetch_single_voice(text, voice, cache, temporary, control, log, cue_number)
             pending.unlink(missing_ok=True)
 
 
-def speech_clip(text, voice, temporary, control, log, cue_number):
+def speech_clip(text, voice, temporary, control, log, cue_number, *, rate="+0%", pitch="+0Hz"):
     cache = Path(os.getenv("SHADOW_NARRATION_CACHE", "/data/narration"))
     try:
         cache.mkdir(parents=True, exist_ok=True)
@@ -74,11 +137,28 @@ def speech_clip(text, voice, temporary, control, log, cue_number):
     last_error = None
     for index, candidate in enumerate(candidates):
         try:
-            return _fetch_single_voice(text, candidate, cache, temporary, control, log, cue_number)
+            return _fetch_single_voice(text, candidate, cache, temporary, control, log, cue_number, rate=rate, pitch=pitch)
         except VoiceoverUnavailable as error:
             last_error = error
             if index + 1 < len(candidates):
                 log(f"Voice {candidate} unavailable for cue #{cue_number}; falling back to {candidates[index + 1]}.")
+    if voice.startswith("km-") and _offline_khmer_tts_available():
+        key = sha256(f"offline-khm\0{OFFLINE_KHMER_TTS_MODEL}\0{text}".encode("utf-8")).hexdigest()
+        wav_path = cache / f"{key}.wav"
+        if wav_path.is_file() and wav_path.stat().st_size > 0:
+            return wav_path
+        log(f"Online Khmer voices unavailable for cue #{cue_number}; falling back to offline {OFFLINE_KHMER_TTS_MODEL}.")
+        with NamedTemporaryFile(dir=cache, suffix=".wav", delete=False) as handle:
+            pending = Path(handle.name)
+        try:
+            offline_khmer_speak(text, pending)
+            if pending.stat().st_size > 0:
+                pending.replace(wav_path)
+                return wav_path
+        except Exception as offline_error:
+            log(f"Offline Khmer TTS fallback failed for cue #{cue_number}: {offline_error}")
+        finally:
+            pending.unlink(missing_ok=True)
     raise last_error
 
 
@@ -99,7 +179,9 @@ def build_narration(cues, info, voice, temporary, ffmpeg, control, update):
             available = min(samples - start, round((latest_end - cue.start) * SAMPLE_RATE / 1000))
             if not cue.khmer.strip() or available < 1:
                 continue
-            mp3 = speech_clip(cue.khmer, voice, temporary, control, ffmpeg.log, index + 1)
+            cue_voice, cue_rate, cue_pitch = resolve_voice_profile(voice, getattr(cue, "speaker", ""))
+            mp3 = speech_clip(cue.khmer, cue_voice, temporary, control, ffmpeg.log, index + 1,
+                              rate=cue_rate, pitch=cue_pitch)
             clip = temporary / "cue.wav"
             control.checkpoint()
             decode = ["-loglevel", "error", "-i", str(mp3), "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le"]

@@ -161,3 +161,40 @@ def test_narration_cache_reuses_audio_after_a_retry(tmp_path, monkeypatch):
     assert first == second
     assert len(calls) == 2
     assert "Retrying in 2s" in emitted[0]
+
+
+def test_resolve_voice_profile_character_presets():
+    from app.narration import resolve_voice_profile
+
+    assert resolve_voice_profile("km-KH-SreymomNeural", "") == ("km-KH-SreymomNeural", "+0%", "+0Hz")
+    assert resolve_voice_profile("km-KH-SreymomNeural", "old_man") == ("km-KH-PisethNeural", "-8%", "-18Hz")
+    assert resolve_voice_profile("km-KH-PisethNeural", "young woman") == ("km-KH-SreymomNeural", "+6%", "+18Hz")
+    assert resolve_voice_profile("km-KH-PisethNeural", "child") == ("km-KH-SreymomNeural", "+8%", "+35Hz")
+
+
+def test_speech_clip_falls_back_to_alternate_voice_then_offline_khmer_tts(tmp_path, monkeypatch):
+    from app.narration import speech_clip
+
+    monkeypatch.setenv("SHADOW_NARRATION_CACHE", str(tmp_path))
+    logs = []
+    edge_voices = []
+
+    def fail_edge(_text, voice, _path):
+        edge_voices.append(voice)
+        raise RuntimeError("close code 1006")
+
+    def fake_offline(_text, path):
+        path.write_bytes(b"RIFFmockwav")
+
+    with patch("app.narration.speak", side_effect=fail_edge), \
+         patch("app.narration.time.sleep"), \
+         patch("app.narration._offline_khmer_tts_available", return_value=True), \
+         patch("app.narration.offline_khmer_speak", side_effect=fake_offline) as offline:
+        first = speech_clip("តើឯងចង់ស៊ីពួកយើងមែនទេ?", "km-KH-SreymomNeural", tmp_path, Control(), logs.append, 2)
+        second = speech_clip("តើឯងចង់ស៊ីពួកយើងមែនទេ?", "km-KH-SreymomNeural", tmp_path, Control(), logs.append, 2)
+
+    assert first == second and first.suffix == ".wav"
+    assert "km-KH-SreymomNeural" in edge_voices and "km-KH-PisethNeural" in edge_voices
+    assert any("falling back to km-KH-PisethNeural" in m for m in logs)
+    assert any("falling back to offline" in m for m in logs)
+    assert offline.call_count == 1

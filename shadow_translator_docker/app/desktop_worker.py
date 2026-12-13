@@ -59,7 +59,11 @@ def main():
         edited = request["edited"]
         if edited is None and settings.source_language != settings.target_language:
             emit("activity", "Checking installed Qwen models", -1, -1)
-            settings.llm_model = resolve_model(settings.llm_model, installed_models())
+            settings.llm_model = resolve_model(
+                settings.llm_model,
+                installed_models(target_language=settings.target_language),
+                target_language=settings.target_language,
+            )
             emit("log", f"Local Qwen model: {settings.llm_model}")
         Thread(target=commands, args=(control, stream), daemon=True).start()
         worker = Pipeline(settings, control, lambda *values: emit("progress", *values),

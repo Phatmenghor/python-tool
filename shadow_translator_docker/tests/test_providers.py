@@ -60,6 +60,18 @@ def test_qwen_retries_suspicious_output_with_shorter_budget():
     assert "Never repeat" in second["messages"][0]["content"]
 
 
+def test_khmer_auto_selects_strongest_multilingual_model_and_enforces_script():
+    from app.translator_engine import translation_prompt
+
+    models = ["qwen3:8b", "qwen4:14b", "gemma3:12b", "gemma4:26b", "translategemma:12b"]
+    assert resolve_model("", models, target_language="km") == "translategemma:12b"
+    assert resolve_model("", models[:-1], target_language="km") == "gemma4:26b"
+    assert resolve_model("", models[:-2], target_language="km") == "gemma3:12b"
+    assert resolve_model("", ["qwen3:8b"], target_language="km") == "qwen3:8b"
+    prompt = translation_prompt("auto", "km")
+    assert "Never output Thai, Lao, or Chinese characters" in prompt
+
+
 def test_khmer_translation_uses_adjacent_dialogue_as_context_only():
     with patch("app.translator_engine.ollama_request", return_value={
         "message": {"content": "តើអ្នកចង់ស៊ីពួកយើងមែនទេ?"}

@@ -40,7 +40,7 @@ class Style:
 
 @dataclass
 class Settings:
-    source_language: str = DEFAULT_PAIR[0]
+    source_language: str = "auto"
     target_language: str = DEFAULT_PAIR[1]
     variant: str = VARIANTS[0]
     model: str = "base"

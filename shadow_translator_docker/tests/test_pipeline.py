@@ -48,7 +48,7 @@ def test_checkpoint_resumes_auto_as_chinese_and_reuses_whisper_after_variant_cha
 def test_video_exports_and_subtitle_rerender_skip_engines(tmp_path):
     source = tmp_path / "clip.mp4"
     source.touch()
-    settings = Settings(hard=True, soft=True, chinese=True)
+    settings = Settings(source_language="zh", hard=True, soft=True, chinese=True)
     whisper = Mock()
     worker = pipeline(settings, whisper, [])
     worker.ffmpeg.run.side_effect = lambda args, **kwargs: Path(args[-1]).write_bytes(b"mock MP4")

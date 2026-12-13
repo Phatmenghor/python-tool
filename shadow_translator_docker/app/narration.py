@@ -196,10 +196,10 @@ def build_narration(cues, info, voice, temporary, ffmpeg, control, update):
             with wave.open(str(clip), "rb") as source:
                 length = source.getnframes()
             if length > available:
-                ffmpeg.run([*decode, "-af", f"atempo={min(length / available, 1.35):.6f}", str(clip)])
+                ffmpeg.run([*decode, "-af", f"atempo={min(length / available, 1.55):.6f}", str(clip)])
             with wave.open(str(clip), "rb") as source:
                 speech = array("h", source.readframes(available))
-            if original_too_long := length > available * 1.35:
+            if original_too_long := length > available * 1.55:
                 ffmpeg.log(f"Narration cue #{index + 1} exceeded its time slot. Review this cue.")
             if speech:
                 if original_too_long:

@@ -1,5 +1,6 @@
 """Run one native desktop job inside the Docker worker image."""
 from dataclasses import asdict
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,24 @@ from .srt_utils import Cue
 from .translator_engine import installed_models, resolve_model
 
 
+LOG_FILE = Path(os.getenv("SHADOW_LOG_FILE", "/desktop/output/shadow-translator.log"))
+
+
+def _write_log(event, values):
+    if event not in {"log", "progress", "activity", "error", "result", "cancelled"}:
+        return
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        detail = " | ".join(str(v) for v in values)
+        with LOG_FILE.open("a", encoding="utf-8") as handle:
+            handle.write(f"{stamp}  [{event}] {detail}\n")
+    except OSError:
+        pass
+
+
 def emit(event, *values):
+    _write_log(event, values)
     print(json.dumps([event, *values], ensure_ascii=False), flush=True)
 
 

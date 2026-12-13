@@ -86,7 +86,11 @@ def run_docker(worker):
                    settings={field: data[field] for field in fields}, style=data["style"],
                    retranslate=getattr(worker, "retranslate", False) is True,
                    edited=None if worker.edited is None else [asdict(cue) for cue in worker.edited])
-    command = ["docker", "compose", "run", "--rm", "--no-deps", "-T",
+    command = ["docker", "compose"]
+    tts_override = Path(DOCKER_PROJECT) / "docker-compose.tts.yml"
+    if tts_override.is_file():
+        command += ["-f", "docker-compose.yml", "-f", "docker-compose.tts.yml"]
+    command += ["run", "--rm", "--no-deps", "-T",
                "-v", f"{source.parent}:/desktop/input:ro", "-v", f"{base.parent}:/desktop/output",
                "app", "python", "-m", "app.desktop_worker"]
     control = worker.control

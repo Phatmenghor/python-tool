@@ -119,14 +119,33 @@ def is_local_translation_model(name):
     return bool(re.match(r"(?:qwen|translategemma|gemma[34]|aya(?:-expanse)?)(?:\d|[:.-]|$)", tag))
 
 
+def _available_ram_bytes():
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    try:
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def installed_models(*, target_language=None):
     data = ollama_request("/api/tags")
     checker = is_local_translation_model if target_language == "km" else is_local_qwen
-    return {
-        item["name"]: item.get("details", {}).get("parameter_size", "")
-        for item in data.get("models", [])
-        if checker(item["name"])
-    }
+    ram = _available_ram_bytes()
+    models = {}
+    for item in data.get("models", []):
+        name = item["name"]
+        if not checker(name):
+            continue
+        size_bytes = item.get("size", 0)
+        if ram and isinstance(size_bytes, (int, float)) and size_bytes > ram * 0.85:
+            continue
+        models[name] = item.get("details", {}).get("parameter_size", "")
+    return models
 
 
 def resolve_model(model, installed, *, target_language=None):

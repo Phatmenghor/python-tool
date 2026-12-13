@@ -1,15 +1,15 @@
-"""Google, OpenAI-compatible, and offline translation adapters."""
+"""Google, local Ollama, and offline translation adapters."""
 from abc import ABC, abstractmethod
+from importlib.util import find_spec
 import json
-import os
+from http.client import HTTPConnection
 from pathlib import Path
 import re
 import subprocess
 import sys
 import time
-from urllib.parse import urlsplit
 
-from .config import ENGINES, VARIANTS
+from .config import GOOGLE_ENGINE, OLLAMA_ENGINE, OLLAMA_ENDPOINT, VARIANTS
 from .languages import DEFAULT_PAIR, language_name
 
 def translation_prompt(source, target):
@@ -76,7 +76,7 @@ class Translator(ABC):
                     if attempt == 2:
                         if limited:
                             raise RuntimeError("The translation provider is rate-limiting requests. "
-                                               "Retry later or switch providers in Settings.") from error
+                                               "Subtitle progress is saved. Retry later or choose another provider in Settings.") from error
                         raise RuntimeError(f"Translation failed: {error}") from error
                     wait = (10, 30)[attempt] if limited else 2 ** attempt
                     reason = "Provider rate limit" if limited else "Translation request failed"
@@ -116,40 +116,57 @@ class GoogleTranslator(Translator):
         return json.loads(result.stdout.decode("utf-8"))
 
 
-class LLMTranslator(Translator):
-    def __init__(self, endpoint, model, api_key=None, *, source=DEFAULT_PAIR[0], target=DEFAULT_PAIR[1], **kwargs):
+def local_model_name(model):
+    model = model.strip()
+    if not model or model.casefold().endswith((":cloud", "-cloud")):
+        raise ValueError("Enter the name of a locally installed Ollama model.")
+    return model
+
+
+class OllamaTranslator(Translator):
+    def __init__(self, model, *, endpoint=OLLAMA_ENDPOINT, source=DEFAULT_PAIR[0], target=DEFAULT_PAIR[1], **kwargs):
         super().__init__(**kwargs)
-        from openai import OpenAI
-        url = urlsplit(endpoint.strip())
-        if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password or url.query or url.fragment:
-            raise ValueError("Enter an HTTP(S) OpenAI-compatible base URL.")
-        if not model.strip():
-            raise ValueError("Enter an LLM model name.")
-        local = url.hostname in {"localhost", "127.0.0.1", "::1"}
-        if url.scheme != "https" and not local:
-            raise ValueError("Remote LLM endpoints must use HTTPS.")
-        key = api_key or os.getenv("SHADOW_TRANSLATOR_API_KEY") or os.getenv("OPENAI_API_KEY")
-        if not key and not local:
-            raise ValueError("Enter an API key for the remote LLM endpoint.")
-        self.client = OpenAI(base_url=endpoint.strip().rstrip("/"), api_key=key or "ollama", timeout=35.0, max_retries=0)
-        self.model = model.strip()
+        if endpoint != OLLAMA_ENDPOINT:
+            raise ValueError(f"Ollama must use {OLLAMA_ENDPOINT}.")
+        self.model = local_model_name(model)
         self.prompt = translation_prompt(source, target)
 
     def request(self, text):
-        response = self.client.chat.completions.create(
-            model=self.model, messages=[{"role": "system", "content": self.prompt}, {"role": "user", "content": text}],
-        )
-        return response.choices[0].message.content
-
-    def close(self):
-        self.client.close()
+        # Direct loopback HTTP ignores proxy settings and never follows redirects.
+        connection = HTTPConnection("localhost", 11434, timeout=35)
+        try:
+            connection.request("POST", "/v1/chat/completions", json.dumps({
+                "model": self.model,
+                "messages": [{"role": "system", "content": self.prompt}, {"role": "user", "content": text}],
+            }), {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"Local Ollama returned HTTP {response.status}. Check that Ollama is running and the model is installed.")
+            return json.loads(response.read())["choices"][0]["message"]["content"]
+        finally:
+            connection.close()
 
 
 NLLB_MODEL = "facebook/nllb-200-distilled-600M"
 NLLB_LANGUAGES = {
-    "zh": "zho_Hans", "en": "eng_Latn", "km": "khm_Khm", "th": "tha_Thai",
+    "zh": "zho_Hans", "en": "eng_Latn", "km": "khm_Khmr", "th": "tha_Thai",
     "vi": "vie_Latn", "ja": "jpn_Jpan", "ko": "kor_Hang", "fr": "fra_Latn", "es": "spa_Latn",
 }
+
+
+def offline_cache_status():
+    missing = [package for package in ("torch", "transformers", "huggingface_hub") if find_spec(package) is None]
+    if missing:
+        return f"Offline NLLB missing dependencies: {', '.join(missing)}."
+    from huggingface_hub import try_to_load_from_cache
+
+    def cached(filename):
+        return isinstance(try_to_load_from_cache(NLLB_MODEL, filename), str)
+
+    if (cached("config.json") and cached("tokenizer.json")
+            and (cached("model.safetensors") or cached("pytorch_model.bin"))):
+        return "Offline NLLB ready · dependencies and cached model files found."
+    return "Offline NLLB model cache missing or incomplete. See the README for setup."
 
 
 class OfflineTranslator(Translator):
@@ -174,6 +191,8 @@ class OfflineTranslator(Translator):
         except OSError as error:
             raise RuntimeError("Offline NLLB could not load its cached model. See the Offline translation setup in the README.") from error
         self.target_id = self.tokenizer.convert_tokens_to_ids(NLLB_LANGUAGES[target])
+        if self.target_id == self.tokenizer.unk_token_id:
+            raise RuntimeError("The cached NLLB tokenizer does not support the selected target language.")
         self.checkpoint()
 
     def request(self, text):
@@ -182,7 +201,10 @@ class OfflineTranslator(Translator):
             self.tokenizer.src_lang = "zho_Hant" if variant == "zh-TW" else "zho_Hans"
         encoded = self.tokenizer(text, return_tensors="pt")
         with self.torch.inference_mode():
-            result = self.model.generate(**encoded, forced_bos_token_id=self.target_id, max_new_tokens=256)
+            result = self.model.generate(
+                **encoded, forced_bos_token_id=self.target_id, max_new_tokens=min(192, max(32, len(text) * 4)),
+                no_repeat_ngram_size=3, repetition_penalty=1.15,
+            )
         return self.tokenizer.decode(result[0], skip_special_tokens=True)
 
     def translate(self, text, maximum=240):
@@ -197,13 +219,13 @@ class OfflineTranslator(Translator):
         return "\n".join(results)
 
 
-def create_translator(settings, api_key, checkpoint, log):
+def create_translator(settings, checkpoint, log):
     options = {"checkpoint": checkpoint, "log": log, "source": settings.source_language, "target": settings.target_language}
-    if settings.engine == ENGINES[1]:
-        return LLMTranslator(settings.endpoint, settings.llm_model, api_key, **options)
-    if settings.engine == ENGINES[2]:
-        return OfflineTranslator(settings.variant, **options)
-    return GoogleTranslator(settings.variant, **options)
+    if settings.engine == OLLAMA_ENGINE:
+        return OllamaTranslator(settings.llm_model, **options)
+    if settings.engine == GOOGLE_ENGINE:
+        return GoogleTranslator(settings.variant, **options)
+    return OfflineTranslator(settings.variant, **options)
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["--google"]:

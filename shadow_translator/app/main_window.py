@@ -72,7 +72,6 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config = config or Config()
         self.settings = self.config.load()
-        self.api_key = ""
         self.jobs = {}
         self.job_monitors = {}
         self.next_id = 0
@@ -348,9 +347,9 @@ class MainWindow(QMainWindow):
 
     def edit_settings(self):
         self.sync_settings()
-        dialog = SettingsDialog(self.settings, self.api_key, self)
+        dialog = SettingsDialog(self.settings, self)
         if dialog.exec():
-            self.settings, self.api_key = dialog.settings, dialog.api_key
+            self.settings = dialog.settings
             self.model_summary.setText(f"Whisper {self.settings.model}  ·  {self.settings.engine}")
             self.persist()
 
@@ -550,7 +549,8 @@ class MainWindow(QMainWindow):
     def open_monitor(self, key):
         dialog = self.job_monitors.get(key)
         if dialog is None:
-            dialog = JobMonitor(self.jobs[key], self)
+            dialog = JobMonitor(self.jobs[key], self, retry=lambda: self.start([key], failed_only=True),
+                                settings=self.edit_settings)
             self.job_monitors[key] = dialog
             dialog.finished.connect(lambda _: self.job_monitors.pop(key, None))
         dialog.showNormal()
@@ -660,6 +660,8 @@ class MainWindow(QMainWindow):
         for key in selected:
             job = self.jobs[key]
             job_pair = job.pair if job.pair and (edited is not None or failed_only) else pair
+            if edited is None and failed_only and job_pair[0] == "auto" and pair[0] != "auto":
+                job_pair = (pair[0], job_pair[1])
             snapshot = replace(self.settings, style=replace(self.settings.style),
                                source_language=job_pair[0], target_language=job_pair[1])
             if job.pair != job_pair:
@@ -684,7 +686,7 @@ class MainWindow(QMainWindow):
             job.steps.clear()
             job.notes.clear()
             job.notes.append("Queued")
-            self.pending.append((key, snapshot, self.api_key))
+            self.pending.append((key, snapshot))
             self.batch[key] = ("Queued", 0)
             self.update_row(key)
         self.persist()
@@ -695,7 +697,7 @@ class MainWindow(QMainWindow):
             self.update_footer()
             return
         while self.pending:
-            key, settings, secret = self.pending.popleft()
+            key, settings = self.pending.popleft()
             job = self.jobs[key]
             try:
                 job.base = output_base(job.source, job.root, settings.output_folder or None, settings.mirror, job.pair)
@@ -705,7 +707,7 @@ class MainWindow(QMainWindow):
                 continue
             self.current_id = key
             self.started = time.monotonic()
-            self.worker = FileWorker(job.source, job.base, settings, secret, job.edits, self.whisper, self)
+            self.worker = FileWorker(job.source, job.base, settings, job.edits, self.whisper, self)
             self.worker.progress.connect(self.on_progress)
             self.worker.activity.connect(self.on_activity)
             self.worker.metadata.connect(self.metadata)
@@ -809,7 +811,7 @@ class MainWindow(QMainWindow):
 
     def cancel_all(self):
         while self.pending:
-            key, _, _ = self.pending.popleft()
+            key, _ = self.pending.popleft()
             self.record(key, "Cancelled", 0)
         if self.worker is not None:
             self.worker.control.cancel()

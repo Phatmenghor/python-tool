@@ -56,11 +56,11 @@ Exports use the selected language codes in their names. Saved review projects ar
 
 | Provider | Configuration | Connectivity |
 | --- | --- | --- |
-| Google Translate (Free) | Default. Uses deep-translator with automatic Simplified/Traditional script detection or a manual override. | Requires internet and is subject to provider rate limits. No API key is required. |
-| OpenAI-compatible | Use the provider base URL and model ID. Examples include `https://api.openai.com/v1` and `https://api.deepseek.com/v1`. Add a key in Settings or set `SHADOW_TRANSLATOR_API_KEY`. | Sends subtitle text to the configured endpoint. |
-| Local Ollama | Choose OpenAI-Compatible LLM. Use `http://localhost:11434/v1` and the exact model name shown by `ollama list`. | Can run locally after downloading a model with suitable translation capability for the selected pair. |
+| Offline NLLB (Local Model) | Default. Choose an explicit source language and use a cached NLLB model. See Offline translation with NLLB below for first-time setup. | Runs entirely locally after the model is cached. |
+| Local Ollama (Free, Offline) | Enter the exact local model name from `ollama list`. Shadow connects only to `http://localhost:11434/v1`. Use a local model and start Ollama with cloud features disabled (`OLLAMA_NO_CLOUD=1`). | Download local model weights once, then translate offline. |
+| Google Translate (Free · may rate-limit) | Optional. Supports automatic Simplified/Traditional script detection or a manual override. | Requires internet and may rate-limit requests. |
 
-Voiceover uses the online Microsoft Edge speech service. Available voices follow the selected target language. ASR runs locally after model download. Settings and window geometry are saved in `~/.shadow_translator/config.json`. API keys entered in Settings are kept in memory for the current session.
+Voiceover uses the online Microsoft Edge speech service. Available voices follow the selected target language. ASR runs locally after model download. Settings and window geometry are saved in `~/.shadow_translator/config.json`. Older provider names fall back to Offline NLLB.
 
 ## Run the offline suite
 

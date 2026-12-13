@@ -15,7 +15,7 @@ from threading import Condition, Thread
 import time
 import wave
 
-from .config import VIDEO, write_json
+from .config import OFFLINE_ENGINE, OLLAMA_ENGINE, VIDEO, write_json
 from .srt_utils import Cue, ass_text, load_project, project_path, read_srt, save_project, write_srt
 from .translator_engine import create_translator, process_flags
 
@@ -360,8 +360,8 @@ def build_narration(cues, info, voice, temporary, ffmpeg, control, update):
 
 
 class Pipeline:
-    def __init__(self, settings, api_key, control, stage, log, whisper=None, metadata=lambda _info: None, activity=lambda *_: None):
-        self.settings, self.api_key, self.control = settings, api_key, control
+    def __init__(self, settings, control, stage, log, whisper=None, metadata=lambda _info: None, activity=lambda *_: None):
+        self.settings, self.control = settings, control
         self.stage, self.log, self.metadata = stage, log, metadata
         self.ffmpeg = FFmpeg(control, log)
         self.whisper = whisper or Whisper()
@@ -389,8 +389,10 @@ class Pipeline:
         self.percent = 0
         self.last_stage = None
         self.control.checkpoint()
-        base.parent.mkdir(parents=True, exist_ok=True)
         source_code, target_code = self.settings.source_language, self.settings.target_language
+        if edited is None and self.settings.engine == OFFLINE_ENGINE and source_code == "auto":
+            raise ValueError("Offline NLLB needs a source language. Choose it in the workspace, then click Start Translation.")
+        base.parent.mkdir(parents=True, exist_ok=True)
         review = project_path(base, (source_code, target_code))
         transcription_stage = f"Transcribing {source_code.upper()}" if source_code != "auto" else "Transcribing"
         translation_stage = f"Translating → {target_code.upper()}"
@@ -399,19 +401,24 @@ class Pipeline:
         work_file = review.with_suffix(".working.json")
         try:
             details = source.stat()
-            fingerprint = [details.st_size, details.st_mtime_ns, self.settings.model, self.settings.variant]
+            fingerprint = [details.st_size, details.st_mtime_ns, self.settings.model]
         except OSError:
             fingerprint = None
+        translation = [source_code, target_code, self.settings.variant, self.settings.engine]
+        if self.settings.engine == OLLAMA_ENGINE:
+            translation.append(self.settings.llm_model)
+        asr_language = source_code
         self.log(f"Processing {source.name}")
         with TemporaryDirectory(prefix=".shadow-", dir=base.parent) as directory:
             temporary = Path(directory)
             subtitle_input = source.suffix.lower() == ".srt"
             info = None
             if edited is None:
-                resumed = self.read_work(work_file, source, fingerprint)
+                resumed = self.read_work(base, work_file, source, fingerprint, translation)
                 translated_count = 0
                 if resumed:
-                    cues, words, translated_count = resumed
+                    cues, words, translated_count, asr_language = resumed
+                    self.log(f"Reusing saved Whisper transcript ({asr_language}, {len(cues):,} cues).")
                     self.log(f"Resuming translation from {translated_count:,} saved cues")
                 elif subtitle_input:
                     cues, words = read_srt(source), []
@@ -439,23 +446,25 @@ class Pipeline:
                     raise ValueError("No speech or subtitle cues were found.")
                 self.update(translation_stage, 50 + translated_count / len(cues) * 22)
                 self.report_work("Translating subtitle cues", translated_count, len(cues))
-                self.save_work(work_file, source, fingerprint, cues, words, translated_count)
+                self.save_work(work_file, source, fingerprint, asr_language, translation, cues, words, translated_count)
                 translator = None
                 try:
                     if source_code != target_code:
-                        translator = create_translator(self.settings, self.api_key, self.control.checkpoint, self.log)
+                        translator = create_translator(self.settings, self.control.checkpoint, self.log)
                     for index in range(translated_count, len(cues)):
                         self.control.checkpoint()
                         cue = cues[index]
                         text = translator.translate(cue.chinese) if translator else cue.chinese
+                        if source_code == "zh" and target_code == "km" and len(text) > 6 * max(1, len(cue.chinese)):
+                            self.log(f"Review cue #{index + 1}: translation is unusually long ({len(text)} vs {len(cue.chinese)} characters).")
                         cues[index] = Cue(cue.start, cue.end, cue.chinese, text)
                         translated_count = index + 1
                         self.report_work("Translating subtitle cues", translated_count, len(cues))
                         self.update(translation_stage, 50 + translated_count / len(cues) * 22)
                         if translated_count % 8 == 0:
-                            self.save_work(work_file, source, fingerprint, cues, words, translated_count)
+                            self.save_work(work_file, source, fingerprint, asr_language, translation, cues, words, translated_count)
                 finally:
-                    self.save_work(work_file, source, fingerprint, cues, words, translated_count)
+                    self.save_work(work_file, source, fingerprint, asr_language, translation, cues, words, translated_count)
                     if hasattr(translator, "close"):
                         translator.close()
             else:
@@ -474,24 +483,38 @@ class Pipeline:
             outputs = self.render(source, base, temporary, cues, info)
             return Result(outputs, review)
 
-    def read_work(self, path, source, fingerprint):
-        if fingerprint is None or not path.is_file():
+    def read_work(self, base, path, source, fingerprint, translation):
+        if fingerprint is None:
             return None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("source") != str(source) or data.get("fingerprint") != fingerprint:
-                return None
-            cues = [Cue(**cue) for cue in data["cues"]]
-            done = data["done"]
-            if type(done) is int and 0 <= done <= len(cues):
-                return cues, data["words"], done
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            pass
+        source_code, target_code = translation[:2]
+        for language in dict.fromkeys((source_code, "auto")):
+            for target in dict.fromkeys((target_code, *LANGUAGES)):
+                candidate = project_path(base, (language, target)).with_suffix(".working.json")
+                try:
+                    data = json.loads(candidate.read_text(encoding="utf-8"))
+                    saved = data["fingerprint"]
+                    if data["source"] != str(source) or saved[:3] != fingerprint:
+                        continue
+                    # Legacy checkpoints encode the speech language in the filename.
+                    asr_language = data.get("asr_language", language)
+                    if asr_language not in {source_code, "auto"}:
+                        continue
+                    cues = [Cue(**cue) for cue in data["cues"]]
+                    words = data["words"]
+                    if not cues or not isinstance(words, list):
+                        continue
+                    done = data["done"]
+                    if candidate == path and data.get("translation") == translation and type(done) is int and 0 <= done <= len(cues):
+                        return cues, words, done, asr_language
+                    return [Cue(cue.start, cue.end, cue.chinese) for cue in cues], words, 0, asr_language
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    continue
         return None
 
-    def save_work(self, path, source, fingerprint, cues, words, done):
+    def save_work(self, path, source, fingerprint, asr_language, translation, cues, words, done):
         if fingerprint is not None:
-            write_json(path, {"source": str(source), "fingerprint": fingerprint, "cues": [asdict(cue) for cue in cues],
+            write_json(path, {"source": str(source), "fingerprint": fingerprint, "asr_language": asr_language,
+                              "translation": translation, "cues": [asdict(cue) for cue in cues],
                               "words": words, "done": done})
 
     def render(self, source, base, temporary, cues, info):

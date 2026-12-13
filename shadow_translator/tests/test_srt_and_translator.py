@@ -8,7 +8,7 @@ import pytest
 
 from app.config import Style, VARIANTS
 from app.srt_utils import Cue, ass_text, edited_cue, format_time, load_project, parse_time, read_srt, save_project, write_srt
-from app.translator_engine import GoogleTranslator, LLMTranslator, Translator, chinese_variant, chunks
+from app.translator_engine import GoogleTranslator, OllamaTranslator, Translator, chinese_variant, chunks
 
 
 @pytest.mark.parametrize(("timestamp", "milliseconds"), [
@@ -95,22 +95,42 @@ def test_google_routes_variant_and_khmer_response(text, variant, expected):
     assert chinese_variant("繁體中文") == "zh-TW"
 
 
-def test_llm_provider_uses_context_and_local_ollama():
-    client = MagicMock()
-    client.chat.completions.create.return_value = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="សួស្តី"))])
-    factory = MagicMock(return_value=client)
-    with patch.dict(sys.modules, {"openai": SimpleNamespace(OpenAI=factory)}):
-        translator = LLMTranslator("http://localhost:11434/v1", "qwen2.5")
-        assert translator.translate("你好") == "សួស្តី"
-        translator.close()
-        with pytest.raises(ValueError, match="HTTPS"):
-            LLMTranslator("http://example.org/v1", "model", api_key="secret")
-    assert factory.call_args.kwargs["base_url"] == "http://localhost:11434/v1"
-    arguments = client.chat.completions.create.call_args.kwargs
-    assert "natural Cambodian Khmer" in arguments["messages"][0]["content"]
-    assert arguments["messages"][1] == {"role": "user", "content": "你好"}
+def test_ollama_provider_uses_only_loopback_and_preserves_context():
+    response = SimpleNamespace(status=200, read=lambda: json.dumps(
+        {"choices": [{"message": {"content": "សួស្តី"}}]}
+    ).encode())
+    with patch("app.translator_engine.HTTPConnection") as connection:
+        client = connection.return_value
+        client.getresponse.return_value = response
+        assert OllamaTranslator("qwen2.5").translate("你好") == "សួស្តី"
+    connection.assert_called_once_with("localhost", 11434, timeout=35)
+    method, path, body, headers = client.request.call_args.args
+    assert (method, path) == ("POST", "/v1/chat/completions")
+    messages = json.loads(body)["messages"]
+    assert "natural Cambodian Khmer" in messages[0]["content"]
+    assert messages[1] == {"role": "user", "content": "你好"}
+    assert headers == {"Content-Type": "application/json"}
     client.close.assert_called_once()
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://example.org/v1", "http://localhost:1234/v1", "http://localhost.example.org:11434/v1",
+    "http://127.0.0.1:11434/v1",
+])
+def test_ollama_rejects_alternate_endpoints(endpoint):
+    with pytest.raises(ValueError, match="localhost:11434"):
+        OllamaTranslator("model", endpoint=endpoint)
+
+
+def test_ollama_rejects_cloud_models_and_does_not_follow_redirects():
+    with pytest.raises(ValueError, match="locally installed"):
+        OllamaTranslator("model:cloud")
+    with patch("app.translator_engine.HTTPConnection") as connection:
+        connection.return_value.getresponse.return_value.status = 302
+        with pytest.raises(RuntimeError, match="HTTP 302"):
+            OllamaTranslator("model").request("hello")
+        connection.assert_called_once()
+        connection.return_value.request.assert_called_once()
 
 
 def test_google_uses_selected_target_language():
@@ -129,3 +149,36 @@ def test_provider_rate_limit_uses_longer_retry_intervals():
         assert translator.translate("你好") == "Hello"
     assert [call.args[0] for call in delay.call_args_list] == [10, 30]
     assert all("Provider rate limit" in message for message in logs)
+
+
+def test_offline_translator_uses_cached_model_and_chinese_scripts():
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app.config import VARIANTS
+    from app.translator_engine import OfflineTranslator
+
+    tokenizer = Mock(return_value={"input_ids": [1, 2]})
+    tokenizer.convert_tokens_to_ids.return_value = 123
+    tokenizer.decode.return_value = "សួស្តី"
+    model = Mock()
+    model.eval.return_value = model
+    model.generate.return_value = [[1, 2]]
+    transformers = SimpleNamespace(AutoTokenizer=Mock(), AutoModelForSeq2SeqLM=Mock())
+    transformers.AutoTokenizer.from_pretrained.return_value = tokenizer
+    transformers.AutoModelForSeq2SeqLM.from_pretrained.return_value = model
+    with patch.dict(sys.modules, {"torch": SimpleNamespace(inference_mode=nullcontext), "transformers": transformers}):
+        adapter = OfflineTranslator(VARIANTS[0], source="zh", target="km")
+    assert adapter.translate("這個國家") == "សួស្តី"
+    assert tokenizer.src_lang == "zho_Hant"
+    assert adapter.translate("这个国家") == "សួស្តី"
+    assert tokenizer.src_lang == "zho_Hans"
+    tokenizer.convert_tokens_to_ids.assert_called_once_with("khm_Khmr")
+    assert model.generate.call_args.kwargs["forced_bos_token_id"] == 123
+    assert model.generate.call_args.kwargs["no_repeat_ngram_size"] == 3
+    assert model.generate.call_args.kwargs["repetition_penalty"] == 1.15
+    assert model.generate.call_args.kwargs["max_new_tokens"] == 32
+    assert transformers.AutoTokenizer.from_pretrained.call_args.kwargs["local_files_only"]
+    assert transformers.AutoModelForSeq2SeqLM.from_pretrained.call_args.kwargs["local_files_only"]

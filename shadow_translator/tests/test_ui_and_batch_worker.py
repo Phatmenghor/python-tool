@@ -1,11 +1,15 @@
+import json
 from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QPushButton
 
-from app.media_pipeline import Result
+from app.config import GOOGLE_ENGINE, OFFLINE_ENGINE, OLLAMA_ENGINE, VARIANTS
+from app.media_pipeline import MediaInfo, Result
 from app.srt_utils import Cue, load_project, project_path, save_project
 
 
@@ -193,13 +197,14 @@ def test_settings_wrap_long_provider_values_on_narrow_windows(window, qtbot):
 
     dialog = SettingsDialog(window.settings, parent=window)
     qtbot.addWidget(dialog)
-    endpoint = "https://example.org/" + "very-long-model-deployment/" * 5 + "v1"
+    model = "long-model-name-" * 14
+    dialog.engine.setCurrentText(OLLAMA_ENGINE)
     dialog.resize(420, 590)
-    dialog.endpoint.setText(endpoint)
+    dialog.llm_model.setText(model)
     dialog.show()
-    qtbot.waitUntil(lambda: dialog.endpoint.height() > 34)
-    assert dialog.endpoint.text() == endpoint
-    assert dialog.engine.currentText() == window.settings.engine
+    qtbot.waitUntil(lambda: dialog.llm_model.height() > 34)
+    assert dialog.llm_model.text() == model
+    assert dialog.engine.currentText() == OLLAMA_ENGINE
 
 
 def test_monitor_shows_steps_real_counts_and_provider_wait(window, qtbot, tmp_path):
@@ -227,3 +232,100 @@ def test_monitor_shows_steps_real_counts_and_provider_wait(window, qtbot, tmp_pa
     assert monitor.steps[2][2].text().endswith("Failed")
     window.current_id = None
     monitor.close()
+
+
+@pytest.mark.parametrize("action,initial_source", [
+    ("Retry Failed", "auto"), ("Start Translation", "auto"), ("Retry Failed", "zh"),
+])
+def test_gui_reuses_failed_transcript_after_settings_change(window, qtbot, tmp_path, action, initial_source):
+    window.show()
+    source = make_file(tmp_path, "lecture.mp4")
+    window.add_sources(tmp_path, [source])
+    window.apply_export_preset("Subtitles Only")
+    window.settings.engine = GOOGLE_ENGINE
+    window.source_language.setCurrentIndex(window.source_language.findData(initial_source))
+    provider = MagicMock()
+    provider.translate.side_effect = ["old translation", RuntimeError("HTTP 429")]
+    words = [{"start": 0, "end": 500, "text": "你好"}]
+    with patch.object(window.whisper, "transcribe", return_value=(
+        [Cue(0, 500, "你好"), Cue(500, 1000, "再见")], words,
+    )) as whisper, patch("app.media_pipeline.FFmpeg") as ffmpeg, patch(
+        "app.media_pipeline.create_translator", return_value=provider,
+    ):
+        ffmpeg.return_value.probe.return_value = MediaInfo(1, True, True)
+        click(qtbot, window, "Start Translation")
+        qtbot.waitUntil(lambda: window.worker is None)
+    whisper.assert_called_once()
+    job = window.jobs[0]
+    assert job.state == "Failed"
+    assert job.error == "HTTP 429"
+    if initial_source == "auto":
+        if action == "Start Translation":
+            # Reproduce the format written by the build that produced the 429 checkpoint.
+            checkpoint = job.review.with_suffix(".working.json")
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            saved["fingerprint"].append(saved.pop("translation")[2])
+            del saved["asr_language"]
+            checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+        window.settings.engine = OFFLINE_ENGINE
+        window.source_language.setCurrentIndex(window.source_language.findData("zh"))
+    else:
+        window.variant.setCurrentIndex(VARIANTS.index("Simplified Chinese"))
+    provider.translate.reset_mock(side_effect=True)
+    provider.translate.return_value = "សួស្តី" * 4
+    with patch.object(window.whisper, "transcribe", side_effect=AssertionError("already transcribed")) as whisper, patch(
+        "app.media_pipeline.create_translator", return_value=provider,
+    ):
+        click(qtbot, window, action)
+        qtbot.waitUntil(lambda: window.worker is None)
+    assert whisper.call_args_list == []
+    assert job.state == "Completed"
+    assert job.pair == ("zh", "km")
+    assert [call.args[0] for call in provider.translate.call_args_list] == ["你好", "再见"]
+    assert any("Reusing saved Whisper transcript" in note for note in job.notes)
+    assert any("Review cue #1" in note for note in job.notes)
+    assert json.loads(job.review.read_text(encoding="utf-8"))["words"] == words
+
+
+def test_monitor_failure_buttons_follow_state(window, qtbot, tmp_path):
+    source = make_file(tmp_path, "lecture.mp4")
+    window.add_sources(tmp_path, [source])
+    with patch.object(window, "edit_settings") as settings, patch.object(window, "start") as start:
+        window.open_monitor(0)
+        monitor = window.job_monitors[0]
+        for state in ("Translating → KM", "Failed", "Cancelled", "Completed"):
+            window.jobs[0].state = state
+            monitor.refresh()
+            recoverable = state in {"Failed", "Cancelled"}
+            assert monitor.retry.isVisible() == recoverable
+            assert monitor.settings.isVisible() == recoverable
+            if recoverable:
+                qtbot.mouseClick(monitor.retry, Qt.MouseButton.LeftButton)
+                qtbot.mouseClick(monitor.settings, Qt.MouseButton.LeftButton)
+        assert settings.call_count == 2
+        assert start.call_count == 2
+        start.assert_called_with([0], failed_only=True)
+    monitor.close()
+
+
+@pytest.mark.parametrize("dependencies,weights,status", [
+    (False, False, "missing dependencies"),
+    (True, False, "cache missing or incomplete"),
+    (True, True, "ready"),
+])
+def test_offline_settings_reports_local_readiness(window, qtbot, dependencies, weights, status):
+    from app.widgets.settings_dialog import SettingsDialog
+
+    def cached(_model, filename):
+        if filename in {"config.json", "tokenizer.json"} or (filename == "pytorch_model.bin" and weights):
+            return "/local/cache/" + filename
+        return None
+
+    with patch("app.translator_engine.find_spec", return_value=object() if dependencies else None), patch(
+        "huggingface_hub.try_to_load_from_cache", side_effect=cached,
+    ) as lookup:
+        dialog = SettingsDialog(window.settings, window)
+        qtbot.addWidget(dialog)
+        dialog.engine.setCurrentText(OFFLINE_ENGINE)
+        assert status in dialog.offline_help.text()
+        assert lookup.called == dependencies

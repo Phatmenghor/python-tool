@@ -1,8 +1,9 @@
+import json
 from pathlib import Path
 
 import pytest
 
-from app.config import Config, Style, output_base, safe_component, scan_inputs
+from app.config import Config, OFFLINE_ENGINE, OLLAMA_ENGINE, Style, output_base, safe_component, scan_inputs
 from app.srt_utils import Cue, project_path, save_project
 
 
@@ -73,8 +74,8 @@ def test_config_persistence(config):
     value.input_folder = "batch"
     value.batch = True
     value.model = "large-v3"
-    value.engine = "OpenAI-Compatible LLM"
-    value.endpoint = "http://localhost:11434/v1"
+    value.engine = OLLAMA_ENGINE
+    value.llm_model = "qwen2.5"
     value.voice = "km-KH-PisethNeural"
     value.style = Style(font="Kantumruy Pro", size=48, color="#CCAAFF", outline=4, shadow=2, margin=28)
     value.geometry = "YWJj"
@@ -96,3 +97,12 @@ def test_output_mapping_reserves_existing_nondefault_language_review(tmp_path):
     save_project(project_path(base, pair), first, [Cue(0, 1, "你", "Hello")])
     assert output_base(second, second.parent, output, pair=pair) != base
     assert output_base(first, first.parent, output, pair=pair) == base
+
+@pytest.mark.parametrize("engine", ["OpenAI-Compatible LLM", "Google Translate (Free)", "unknown"])
+def test_legacy_provider_falls_back_to_offline(config, engine):
+    config.path.write_text(json.dumps({"engine": engine, "llm_model": "gpt-4o-mini",
+                                      "endpoint": "https://api.openai.com/v1"}), encoding="utf-8")
+    settings = config.load()
+    assert settings.engine == OFFLINE_ENGINE
+    assert settings.llm_model == ""
+    assert not hasattr(settings, "endpoint")

@@ -7,7 +7,7 @@ from .progress import STEPS, SmoothProgress, format_elapsed, step_index
 
 
 class JobMonitor(QDialog):
-    def __init__(self, job, parent):
+    def __init__(self, job, parent, *, retry, settings):
         super().__init__(parent, Qt.WindowType.Window)
         self.job = job
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -46,6 +46,10 @@ class JobMonitor(QDialog):
         self.log.setAccessibleName("File activity")
         layout.addWidget(self.log, 1)
         controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        self.retry = controls.addButton("Retry", QDialogButtonBox.ButtonRole.ActionRole)
+        self.settings = controls.addButton("Settings…", QDialogButtonBox.ButtonRole.ActionRole)
+        self.retry.clicked.connect(retry)
+        self.settings.clicked.connect(settings)
         controls.rejected.connect(self.close)
         layout.addWidget(controls)
         self.refresh()
@@ -60,6 +64,9 @@ class JobMonitor(QDialog):
 
     def refresh(self):
         job = self.job
+        recoverable = job.state in {"Failed", "Cancelled"}
+        self.retry.setVisible(recoverable)
+        self.settings.setVisible(recoverable)
         pair = " → ".join(language_name(code) for code in job.pair) if job.pair else ""
         self.state.setText(" · ".join(value for value in (job.state, pair, job.error) if value))
         self.progress.setValue(job.progress)

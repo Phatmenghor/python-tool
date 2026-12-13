@@ -4,13 +4,14 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTextLayout, QTextOption
 from PySide6.QtWidgets import (
     QColorDialog, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QMessageBox, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from .selector import ReadableSelector
 from .settings_layout import WrappingField, WrappingSelector, responsive_form
-from ..config import ENGINES, FONTS, MODELS, Style
+from ..config import ENGINES, FONTS, MODELS, OFFLINE_ENGINE, OLLAMA_ENGINE, OLLAMA_ENDPOINT, Style
 from ..theme import button
+from ..translator_engine import local_model_name, offline_cache_status
 from ..languages import language_name, narration_voice, voices_for
 
 SAMPLES = {"km": "សូមស្វាគមន៍មកកាន់កម្មវិធីបកប្រែ Shadow", "zh": "欢迎使用 Shadow 翻译",
@@ -79,10 +80,9 @@ def spin(value, low, high):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings, api_key="", parent=None):
+    def __init__(self, settings, parent=None):
         super().__init__(parent)
         self.settings = replace(settings)
-        self.api_key = api_key
         self.setWindowTitle("Translator settings & subtitle preview")
         screen = self.screen().availableGeometry()
         self.resize(min(740, screen.width() - 36), min(700, screen.height() - 65))
@@ -97,11 +97,7 @@ class SettingsDialog(QDialog):
         form = responsive_form(translation_group)
         self.model = self.selector(MODELS, settings.model)
         self.engine = self.selector(ENGINES, settings.engine)
-        self.endpoint = WrappingField(settings.endpoint)
         self.llm_model = WrappingField(settings.llm_model)
-        self.key = QLineEdit(api_key)
-        self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setPlaceholderText("Optional API key")
         self.voice_ids = voices_for(settings.target_language)
         self.voice = self.selector(self.voice_ids, narration_voice(settings))
         self.font = combo(FONTS, settings.style.font)
@@ -118,13 +114,16 @@ class SettingsDialog(QDialog):
         color_row.addWidget(button("Choose color…", self.choose_color))
         color_row.addStretch()
         for name, widget in (
-            ("Whisper model", self.model), ("Translation provider", self.engine), ("API base URL", self.endpoint),
-            ("LLM model ID", self.llm_model), ("API key", self.key), (f"{language_name(settings.target_language)} voice", self.voice),
+            ("Whisper model", self.model), ("Translation provider", self.engine),
+            ("Ollama model name", self.llm_model), (f"{language_name(settings.target_language)} voice", self.voice),
         ):
             form.addRow(name, widget)
-        key_help = QLabel("The API key is kept for this session. You can also set SHADOW_TRANSLATOR_API_KEY.")
-        key_help.setWordWrap(True)
-        form.addRow(key_help)
+        self.ollama_help = QLabel(f"Connects to {OLLAMA_ENDPOINT}. Install a local model and run Ollama in local-only mode.")
+        self.ollama_help.setWordWrap(True)
+        form.addRow(self.ollama_help)
+        self.offline_help = QLabel()
+        self.offline_help.setWordWrap(True)
+        form.addRow(self.offline_help)
         layout.addWidget(translation_group)
         style_group = QGroupBox("Subtitle Style")
         style_form = responsive_form(style_group)
@@ -155,9 +154,13 @@ class SettingsDialog(QDialog):
         return control
 
     def update_provider(self, *_):
-        enabled = self.engine.currentIndex() == 1
-        for control in (self.endpoint, self.llm_model, self.key):
-            control.setEnabled(enabled)
+        enabled = self.engine.currentText() == OLLAMA_ENGINE
+        offline = self.engine.currentText() == OFFLINE_ENGINE
+        self.offline_help.setVisible(offline)
+        if offline:
+            self.offline_help.setText(offline_cache_status() + "\nChoose a specific source language before starting.")
+        self.llm_model.setEnabled(enabled)
+        self.ollama_help.setVisible(enabled)
 
     def current_style(self):
         return Style(self.font.currentText().strip(), self.size.value(), self.color, self.outline.value(),
@@ -179,13 +182,12 @@ class SettingsDialog(QDialog):
         style = self.current_style()
         try:
             style.validate()
-            if self.engine.currentIndex() == 1 and not (self.endpoint.text().strip() and self.llm_model.text().strip()):
-                raise ValueError("Enter an API base URL and LLM model ID.")
+            if self.engine.currentText() == OLLAMA_ENGINE:
+                local_model_name(self.llm_model.text())
         except ValueError as error:
             QMessageBox.warning(self, "Check settings", str(error))
             return
         self.settings = replace(self.settings, model=self.model.currentText(), engine=self.engine.currentText(),
-                                endpoint=self.endpoint.text().strip(), llm_model=self.llm_model.text().strip(),
+                                llm_model=self.llm_model.text().strip(),
                                 voice=self.voice_ids[self.voice.currentIndex()], style=style)
-        self.api_key = self.key.text().strip()
         super().accept()

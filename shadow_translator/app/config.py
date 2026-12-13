@@ -15,7 +15,11 @@ SUPPORTED = VIDEO | AUDIO | {".srt"}
 MODELS = ("tiny", "base", "small", "medium", "large-v3")
 VOICES = ("km-KH-SreymomNeural", "km-KH-PisethNeural")
 VARIANTS = ("Auto-Detect Chinese", "Simplified Chinese", "Traditional Chinese")
-ENGINES = ("Google Translate (Free)", "OpenAI-Compatible LLM", "Offline NLLB (Local Model)")
+GOOGLE_ENGINE = "Google Translate (Free · may rate-limit)"
+OLLAMA_ENGINE = "Local Ollama (Free, Offline)"
+OFFLINE_ENGINE = "Offline NLLB (Local Model)"
+OLLAMA_ENDPOINT = "http://localhost:11434/v1"
+ENGINES = (OFFLINE_ENGINE, OLLAMA_ENGINE, GOOGLE_ENGINE)
 FONTS = ("Kantumruy Pro", "Noto Sans Khmer", "Khmer OS", "Khmer Sangam MN", "Leelawadee UI")
 OUTPUT_FOLDER = "translated"
 
@@ -52,9 +56,8 @@ class Settings:
     target_language: str = DEFAULT_PAIR[1]
     variant: str = VARIANTS[0]
     model: str = "base"
-    engine: str = ENGINES[0]
-    endpoint: str = "https://api.openai.com/v1"
-    llm_model: str = "gpt-4o-mini"
+    engine: str = OFFLINE_ENGINE
+    llm_model: str = ""
     voice: str = VOICES[0]
     hard: bool = True
     soft: bool = False
@@ -105,8 +108,10 @@ class Config:
                 settings.style = style
             except ValueError:
                 pass
+        if settings.engine not in ENGINES:
+            settings.llm_model = ""
         for name, choices, default in (
-            ("model", MODELS, "base"), ("engine", ENGINES, ENGINES[0]),
+            ("model", MODELS, "base"), ("engine", ENGINES, OFFLINE_ENGINE),
             ("variant", VARIANTS, VARIANTS[0]),
         ):
             if getattr(settings, name) not in choices:

@@ -125,7 +125,7 @@ def test_mocked_video_pipeline_and_edit_render(tmp_path):
     settings = Settings(hard=True, soft=True, chinese=True, dubbing=False)
     whisper = MagicMock()
     whisper.transcribe.return_value = ([Cue(0, 500, "你好")], [])
-    pipeline = Pipeline(settings, "", Control(), lambda *event: stages.append(event), lambda _: None, whisper)
+    pipeline = Pipeline(settings, Control(), lambda *event: stages.append(event), lambda _: None, whisper)
     pipeline.ffmpeg = MagicMock()
     pipeline.ffmpeg.probe.return_value = MediaInfo(1.5, True, True)
     pipeline.ffmpeg.run.side_effect = lambda argv, **_: Path(argv[-1]).touch()
@@ -149,7 +149,7 @@ def test_mocked_video_pipeline_and_edit_render(tmp_path):
 def test_subtitle_only_pipeline_cannot_invoke_media_tools(tmp_path):
     source = tmp_path / "captions.srt"
     source.write_text("1\n00:00:00,000 --> 00:00:00,800\n你好\n", encoding="utf-8")
-    pipeline = Pipeline(Settings(dubbing=True), "", Control(), lambda *_: None, lambda _: None)
+    pipeline = Pipeline(Settings(dubbing=True), Control(), lambda *_: None, lambda _: None)
     pipeline.ffmpeg = MagicMock()
     provider = MagicMock()
     provider.translate.return_value = "សួស្តី"
@@ -200,7 +200,7 @@ def test_selected_language_controls_subtitle_metadata_and_exports(tmp_path):
     translator = MagicMock()
     translator.translate.return_value = "Hello"
     with patch("app.media_pipeline.create_translator", return_value=translator):
-        result = Pipeline(settings, "", Control(), lambda *_: None, lambda *_: None).run(source, base)
+        result = Pipeline(settings, Control(), lambda *_: None, lambda *_: None).run(source, base)
     assert result.review == project_path(base, ("zh", "en"))
     assert {path.name for path in result.files} == {"lesson.en.srt", "lesson.zh-en.srt"}
     assert "Hello" in (tmp_path / "lesson.en.srt").read_text()
@@ -230,7 +230,7 @@ def test_failed_translation_resumes_previous_transcription_and_cues(tmp_path):
     whisper = MagicMock()
     whisper.transcribe.return_value = ([Cue(0, 500, "你好"), Cue(500, 1000, "再见")], [])
     activity = []
-    first = Pipeline(settings, "", Control(), lambda *_: None, lambda *_: None, whisper,
+    first = Pipeline(settings, Control(), lambda *_: None, lambda *_: None, whisper,
                      activity=lambda *event: activity.append(event))
     first.ffmpeg = MagicMock()
     first.ffmpeg.probe.return_value = MediaInfo(1, True, True)
@@ -242,7 +242,7 @@ def test_failed_translation_resumes_previous_transcription_and_cues(tmp_path):
     assert (tmp_path / "result.shadow.working.json").is_file()
     assert ("Translating subtitle cues", 0, 2) in activity
 
-    second = Pipeline(settings, "", Control(), lambda *_: None, lambda *_: None, whisper)
+    second = Pipeline(settings, Control(), lambda *_: None, lambda *_: None, whisper)
     provider.translate.side_effect = None
     provider.translate.return_value = "Goodbye"
     provider.translate.reset_mock()

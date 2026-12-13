@@ -30,15 +30,15 @@ class FileWorker(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, source, base, settings, api_key=None, edited=None, whisper=None, parent=None):
+    def __init__(self, source, base, settings, edited=None, whisper=None, parent=None):
         super().__init__(parent)
         self.source, self.base, self.settings = source, base, settings
-        self.api_key, self.edited, self.whisper = api_key, edited, whisper
+        self.edited, self.whisper = edited, whisper
         self.control = Control()
 
     def run(self):
         try:
-            pipeline = Pipeline(self.settings, self.api_key, self.control,
+            pipeline = Pipeline(self.settings, self.control,
                                 self.progress.emit, self.diagnostic.emit, self.whisper, self.metadata.emit, self.activity.emit)
             self.succeeded.emit(pipeline.run(self.source, self.base, self.edited))
         except Cancelled:

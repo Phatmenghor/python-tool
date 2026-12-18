@@ -1,13 +1,14 @@
 """Speech transcription, translation, narration, and FFmpeg rendering."""
 from array import array
 import asyncio
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import math
 from pathlib import Path, PureWindowsPath
 import os
 import platform
 from queue import Empty, SimpleQueue
+import signal
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -15,6 +16,7 @@ from threading import Condition, Thread
 import time
 import wave
 
+from .work_estimate import Estimate
 from .config import OFFLINE_ENGINE, OLLAMA_ENGINE, VIDEO, write_json
 from .srt_utils import Cue, ass_text, load_project, project_path, read_srt, save_project, write_srt
 from .translator_engine import create_translator, process_flags
@@ -33,10 +35,15 @@ class Control:
     def __init__(self):
         self.condition = Condition()
         self.paused = False
+        self.pause_seconds = 0.0
         self.cancelled = False
 
     def pause(self, state):
         with self.condition:
+            if state and not self.paused:
+                self.pause_start = time.monotonic()
+            elif self.paused and not state:
+                self.pause_seconds += time.monotonic() - self.pause_start
             self.paused = state
             self.condition.notify_all()
 
@@ -196,6 +203,15 @@ class FFmpeg:
             try:
                 while True:
                     self.control.check_cancel()
+                    if self.control.paused:
+                        if os.name == "posix":
+                            process.send_signal(signal.SIGSTOP)
+                        try:
+                            self.control.checkpoint()
+                        finally:
+                            if os.name == "posix":
+                                process.send_signal(signal.SIGCONT)
+                        last_line = time.monotonic()
                     try:
                         line = messages.get(timeout=0.2)
                     except Empty:
@@ -208,6 +224,8 @@ class FFmpeg:
                     key, sep, value = line.partition("=")
                     if sep and key == "out_time_us" and duration and value.lstrip("-").isdigit():
                         on_progress(max(0, min(1, int(value) / (duration * 1_000_000))))
+                    elif duration and key in ("fps", "speed"):
+                        self.log(f"FFmpeg {key}={value.strip()}")
                     elif not (sep and key.replace("_", "").replace("0", "").isalnum() and " " not in key):
                         if line:
                             recent = (recent + [line])[-12:]
@@ -241,6 +259,22 @@ def decode_waveform(source, control, on_samples=lambda _count: None):
     if not samples:
         raise RuntimeError("No decodable audio was found in this file.")
     return np.frombuffer(samples, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def speech_end_ms(start, end, words):
+    """Ignore a zero-length Whisper token stranded after a long silence."""
+    if not words or end - start < 3000:
+        return end
+    tail = words[-1]
+    if tail.start is None or tail.end is None or tail.start != tail.end or round(tail.end * 1000) != end:
+        return end
+    for word in reversed(words[:-1]):
+        if word.start is not None and word.end is not None and word.end > word.start:
+            last = round(word.end * 1000)
+            if start < last <= end - 3000:
+                return last
+            break
+    return end
 
 
 class Whisper:
@@ -282,6 +316,7 @@ class Whisper:
                     start = max(0, round(segment.start * 1000))
                     end = max(start + 1, round(segment.end * 1000))
                     if segment.text.strip():
+                        end = speech_end_ms(start, end, segment.words)
                         cues.append(Cue(start, end, segment.text.strip()))
                     for word in segment.words or ():
                         if word.start is not None and word.end is not None:
@@ -290,6 +325,9 @@ class Whisper:
                     progress_duration = duration or details.duration
                     update(min(1, segment.end / progress_duration) if progress_duration else 0)
                     activity("Recognizing speech", round(segment.end), round(progress_duration) if progress_duration else -1)
+                if duration:
+                    update(1)
+                    activity("Recognizing speech", round(duration), round(duration))
                 return cues, words
             except (RuntimeError, OSError) as error:
                 if device != "cuda":
@@ -394,11 +432,21 @@ class Pipeline:
         self.last_stage = None
         self.last_work = ("", -1, -1)
         self.work_time = 0.0
+        self.estimate = Estimate()
+
+    def measure(self, stage, done, total):
+        self.estimate.paused = self.control.pause_seconds
+        self.update(stage, self.estimate.observe(stage, done, total))
+
+    def media_progress(self, stage, label, duration, ratio):
+        self.measure(stage, ratio * duration, duration)
+        if duration:
+            self.report_work(label, min(int(duration * ratio), max(0, round(duration)-1)), round(duration))
 
     def report_work(self, label, done=-1, total=-1):
         now = time.monotonic()
         event = (label, done, total)
-        urgent = label != self.last_work[0] or (total > 0 and done >= total)
+        urgent = label != self.last_work[0] or (total > 0 and done >= total) or label in {"Translating subtitle cues", "Synthesizing narration", "Saving output files"}
         if event != self.last_work and (urgent or now - self.work_time >= 0.12):
             self.last_work, self.work_time = event, now
             self.activity(*event)
@@ -412,6 +460,8 @@ class Pipeline:
     def run(self, source, base, edited=None):
         self.percent = 0
         self.last_stage = None
+        self.estimate = Estimate(base.parent / ".shadow-rates.json")
+        self.estimate.plan["Pending transcript"] = 1
         self.control.checkpoint()
         source_code, target_code = self.settings.source_language, self.settings.target_language
         if edited is None and self.settings.engine == OFFLINE_ENGINE and source_code == "auto":
@@ -442,12 +492,13 @@ class Pipeline:
                 translated_count = 0
                 if resumed:
                     cues, words, translated_count, asr_language = resumed
+                    self.log("Using cached transcription")
                     self.log(f"Reusing saved Whisper transcript ({asr_language}, {len(cues):,} cues).")
                     self.log(f"Resuming translation from {translated_count:,} saved cues")
                 elif subtitle_input:
                     cues, words = read_srt(source), []
                 else:
-                    self.update("Extracting Audio", 2)
+                    self.update("Extracting Audio", 0)
                     self.report_work("Opening media")
                     info = self.ffmpeg.probe(source)
                     self.metadata(info)
@@ -458,17 +509,20 @@ class Pipeline:
                         speech_input = temporary / "speech.wav"
                         self.report_work("Extracting audio")
                         self.ffmpeg.run(extract_audio_command(source, speech_input), duration=info.duration,
-                                        on_progress=lambda ratio: self.update("Extracting Audio", 2 + ratio * 10))
+                                        on_progress=lambda ratio: self.media_progress("Extracting Audio", "Extracting audio", info.duration, ratio))
+                        self.report_work("Extracting audio", round(info.duration), round(info.duration))
                     else:
                         self.log("Reading the original audio directly with the app’s built-in decoder.")
-                    self.update(transcription_stage, 12)
+                    self.update(transcription_stage, self.percent)
                     cues, words = self.whisper.transcribe(
                         speech_input, self.settings.model, info.duration, self.control,
-                        lambda ratio: self.update(transcription_stage, 12 + ratio * 38), self.log,
+                        lambda ratio: self.measure(transcription_stage, ratio * info.duration, info.duration), self.log,
                         language=source_code, activity=self.report_work)
                 if not cues:
                     raise ValueError("No speech or subtitle cues were found.")
-                self.update(translation_stage, 50 + translated_count / len(cues) * 22)
+                self.estimate.plan = {"Synthesizing Voice": len(cues) if self.settings.dubbing else 0,
+                                      "Rendering Video": info.duration if info and (self.settings.hard or self.settings.soft) else 0}
+                self.measure(translation_stage, translated_count, len(cues))
                 self.report_work("Translating subtitle cues", translated_count, len(cues))
                 self.save_work(work_file, source, fingerprint, asr_language, translation, cues, words, translated_count)
                 translator = None
@@ -484,10 +538,10 @@ class Pipeline:
                         text = translator.translate(cue.chinese) if translator else cue.chinese
                         if source_code == "zh" and target_code == "km" and len(text) > 6 * max(1, len(cue.chinese)):
                             self.log(f"Review cue #{index + 1}: translation is unusually long ({len(text)} vs {len(cue.chinese)} characters).")
-                        cues[index] = Cue(cue.start, cue.end, cue.chinese, text)
+                        cues[index] = replace(cue, khmer=text)
                         translated_count = index + 1
                         self.report_work("Translating subtitle cues", translated_count, len(cues))
-                        self.update(translation_stage, 50 + translated_count / len(cues) * 22)
+                        self.measure(translation_stage, translated_count, len(cues))
                         if translated_count % 8 == 0:
                             self.save_work(work_file, source, fingerprint, asr_language, translation, cues, words, translated_count)
                 finally:
@@ -495,6 +549,8 @@ class Pipeline:
                     if hasattr(translator, "close"):
                         translator.close()
             else:
+                self.log("Using cached transcription")
+                self.log("Using saved translation")
                 cues = list(edited)
                 words = []
                 if review.is_file():
@@ -508,6 +564,7 @@ class Pipeline:
             save_project(review, source, cues, words)
             work_file.unlink(missing_ok=True)
             outputs = self.render(source, base, temporary, cues, info)
+            self.estimate.save()
             return Result(outputs, review)
 
     def read_work(self, base, path, source, fingerprint, translation):
@@ -533,7 +590,7 @@ class Pipeline:
                     done = data["done"]
                     if candidate == path and data.get("translation") == translation and type(done) is int and 0 <= done <= len(cues):
                         return cues, words, done, asr_language
-                    return [Cue(cue.start, cue.end, cue.chinese) for cue in cues], words, 0, asr_language
+                    return [replace(cue, khmer="") for cue in cues], words, 0, asr_language
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     continue
         return None
@@ -546,7 +603,7 @@ class Pipeline:
 
     def render(self, source, base, temporary, cues, info):
         settings = self.settings
-        self.update("Rendering Video", 72)
+        self.update("Preparing exports", self.percent)
         self.report_work("Preparing exports")
         source_code, target_code = settings.source_language, settings.target_language
         media = source.suffix.lower() != ".srt"
@@ -589,28 +646,42 @@ class Pipeline:
             ext = ".mp4" if video else ".m4a"
             dub = temporary / ("dubbed" + ext)
             def prepare_dub():
-                self.update("Synthesizing Voice", offset)
+                self.measure("Synthesizing Voice", 0, len(cues))
                 self.report_work("Synthesizing narration", 0, len(cues))
 
                 def voice_progress(ratio):
-                    self.update("Synthesizing Voice", offset + ratio * width * 0.7)
+                    self.measure("Synthesizing Voice", round(ratio * len(cues)), len(cues))
                     self.report_work("Synthesizing narration", round(ratio * len(cues)), len(cues))
 
                 narration = build_narration(cues, info, narration_voice(settings), temporary, self.ffmpeg, self.control,
                                             voice_progress, alternate_voices=voices_for(target_code))
                 return dub_command(source, narration, dub, info)
             renders.append((prepare_dub, dub, f".dubbed-{target_code}" + ext))
+        self.estimate.plan = {"Rendering Video": len(renders) * info.duration if renders else 0,
+                              "Synthesizing Voice": len(cues) if media and settings.dubbing else 0}
         for index, (command, path, suffix) in enumerate(renders):
-            width = 27 / len(renders)
-            offset = 72 + index * width
             args = command()
-            self.update("Rendering Video", offset)
-            self.report_work(f"Rendering output {index + 1} of {len(renders)}")
-            self.ffmpeg.run(args, cwd=temporary, duration=info.duration,
-                            on_progress=lambda ratio: self.update("Rendering Video", offset + ratio * width))
+            label = f"Rendering output {index + 1} of {len(renders)}"
+
+            def render_progress(ratio):
+                self.measure("Rendering Video", (index + ratio) * info.duration, len(renders) * info.duration)
+                if info.duration:
+                    self.report_work(label, min(int(ratio * info.duration), max(0, round(info.duration)-1)), round(info.duration))
+
+            render_progress(0)
+            self.ffmpeg.run(args, cwd=temporary, duration=info.duration, on_progress=render_progress)
+            self.report_work(label, round(info.duration), round(info.duration))
             exports.append((path, suffix))
         self.control.checkpoint()
         final = []
+        self.update("Validating output", self.percent)
+        for index, (path, suffix) in enumerate(exports, 1):
+            if not path.stat().st_size:
+                raise ValueError(f"Empty export: {path.name}")
+            if suffix.endswith(".mp4") and not self.ffmpeg.probe(path).has_video:
+                raise ValueError("Exported MP4 has no video.")
+            self.report_work("Checking outputs", index, len(exports))
+        self.update("Saving Files", self.percent)
         self.report_work("Saving output files", 0, len(exports))
         for path, suffix in exports:
             target = base.with_name(base.name + suffix)

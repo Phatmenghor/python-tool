@@ -75,24 +75,31 @@ class DockerControl:
 
 
 def run_docker(worker):
-    worker.progress.emit("Preparing Docker", 1)
+    worker.progress.emit("Preparing Docker", 0)
     worker.activity.emit("Starting the Docker worker", -1, -1)
     source, base = worker.source.resolve(), worker.base.resolve()
     base.parent.mkdir(parents=True, exist_ok=True)
     data = asdict(worker.settings)
     fields = ("source_language", "target_language", "variant", "model", "llm_model",
               "hard", "soft", "chinese", "khmer", "bilingual", "dubbing", "voice")
-    request = dict(source=str(source), filename=source.name, basename=base.name,
+    request = dict(job_id=vars(worker).get("job_id", "worker"), source=str(source), filename=source.name, basename=base.name,
                    settings={field: data[field] for field in fields}, style=data["style"],
                    retranslate=getattr(worker, "retranslate", False) is True,
+                   repair_flagged=getattr(worker, "repair_flagged", False) is True,
                    edited=None if worker.edited is None else [asdict(cue) for cue in worker.edited])
-    command = ["docker", "compose"]
-    tts_override = Path(DOCKER_PROJECT) / "docker-compose.tts.yml"
-    if tts_override.is_file():
-        command += ["-f", "docker-compose.yml", "-f", "docker-compose.tts.yml"]
-    command += ["run", "--rm", "--no-deps", "-T",
-               "-v", f"{source.parent}:/desktop/input:ro", "-v", f"{base.parent}:/desktop/output",
-               "app", "python", "-m", "app.desktop_worker"]
+    if os.getenv("SHADOW_PORTABLE") == "1":
+        # The worker shares our container. Never mount the Docker daemon socket.
+        import sys
+        command = [sys.executable, "-m", "app.desktop_worker"]
+        request["output_base"] = str(base)
+    else:
+        command = ["docker", "compose"]
+        tts_override = Path(DOCKER_PROJECT) / "docker-compose.tts.yml"
+        if tts_override.is_file():
+            command += ["-f", "docker-compose.yml", "-f", "docker-compose.tts.yml"]
+        command += ["run", "--rm", "--no-deps", "-T",
+                   "-v", f"{source.parent}:/desktop/input:ro", "-v", f"{base.parent}:/desktop/output",
+                   "app", "python", "-m", "app.desktop_worker"]
     control = worker.control
     terminal = None
     diagnostics = []
@@ -133,4 +140,8 @@ def run_docker(worker):
         worker.succeeded.emit(Result(tuple(base.parent / name for name in files), base.parent / review))
     else:
         message = terminal[1][0] if terminal and terminal[0] == "error" else "\n".join(diagnostics[-4:])
-        worker.failed.emit(message or f"Docker worker exited with status {process.returncode}.")
+        if process.returncode == 137:
+            message = "Worker was killed. Check Docker memory, close unused models and retry from the checkpoint."
+        elif "cannot connect to the docker daemon" in message.lower():
+            message = "Docker disconnected. Start Docker Desktop, wait until ready and retry."
+        worker.failed.emit(message or f"Docker worker exited with status {process.returncode}. Check Docker logs and retry.")

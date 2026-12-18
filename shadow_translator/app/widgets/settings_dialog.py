@@ -10,7 +10,8 @@ from PySide6.QtWidgets import (
 from .selector import ReadableSelector
 from .settings_layout import WrappingField, WrappingSelector, responsive_form
 from ..docker_worker import DOCKER_PROJECT, docker_model_label
-from ..config import ENGINES, FONTS, MODELS, OFFLINE_ENGINE, OLLAMA_ENGINE, OLLAMA_ENDPOINT, Style
+from ..fonts import subtitle_fonts
+from ..config import ENGINES, MODELS, OFFLINE_ENGINE, OLLAMA_ENGINE, OLLAMA_ENDPOINT, Style
 from ..theme import button
 from ..translator_engine import local_model_name, offline_cache_status
 from ..languages import language_name, narration_voice, voices_for
@@ -25,6 +26,7 @@ class StylePreview(QWidget):
     def __init__(self, style, language="en"):
         super().__init__()
         self.style = style
+        self.language = language
         self.sample = SAMPLES.get(language, "Welcome to Shadow Translator")
         self.setMinimumHeight(125)
         self.setAccessibleName("Subtitle style preview")
@@ -35,7 +37,7 @@ class StylePreview(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(), QColor("#202734"))
         font = QFont()
-        font.setFamilies([style.font, *FONTS])
+        font.setFamilies([style.font, *subtitle_fonts(self.language)[:8]])
         font.setPixelSize(max(13, round(style.size * 0.56)))
         metrics = QFontMetricsF(font)
         available = max(1, self.width() - 24)
@@ -101,9 +103,10 @@ class SettingsDialog(QDialog):
         self.llm_model = WrappingField(settings.llm_model)
         self.voice_ids = voices_for(settings.target_language)
         self.voice = self.selector(self.voice_ids, narration_voice(settings))
-        self.font = combo(FONTS, settings.style.font)
-        self.font.setEditable(True)
-        self.font.setCurrentText(settings.style.font)
+        self.font = combo(subtitle_fonts(settings.target_language), settings.style.font)
+        if not DOCKER_PROJECT:
+            self.font.setEditable(True)
+            self.font.setCurrentText(settings.style.font)
         self.size = spin(settings.style.size, 12, 120)
         self.outline = spin(settings.style.outline, 0, 12)
         self.shadow = spin(settings.style.shadow, 0, 12)

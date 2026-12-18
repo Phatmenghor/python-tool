@@ -1,0 +1,7 @@
+input/*
+output/*
+!input/.keep
+!output/.keep
+*.log
+__pycache__/
+.env

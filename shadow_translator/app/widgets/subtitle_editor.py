@@ -1,11 +1,13 @@
+import re
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QStyledItemDelegate, QTableWidget,
+    QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QStyledItemDelegate, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from ..config import FONTS
+from ..fonts import subtitle_fonts
 from ..languages import DEFAULT_PAIR, language_name
 from ..srt_utils import edited_cue, format_time, read_srt
 from ..theme import button, muted
@@ -41,6 +43,10 @@ class SubtitleEditor(QWidget):
         self.save = button("Save Edits", lambda: self.submit(False))
         self.render = button("Re-Render Video with Edited Subtitles", lambda: self.submit(True), True)
         self.import_srt = button("Import Translated SRT", self.import_translation)
+        self.repair_flagged = QPushButton("Retranslate Flagged Cues")
+        self.repair_flagged.hide()
+        self.repair_enabled = False
+        toolbar.addWidget(self.repair_flagged)
         toolbar.addWidget(self.import_srt)
         toolbar.addWidget(self.save)
         toolbar.addWidget(self.render)
@@ -52,6 +58,7 @@ class SubtitleEditor(QWidget):
         self.search.textChanged.connect(self.filter_cues)
         search_bar.addWidget(self.search, 1)
         self.cue_count = muted()
+        self.cue_count.setMinimumWidth(self.cue_count.fontMetrics().horizontalAdvance("999,999 / 999,999 cues") + 12)
         search_bar.addWidget(self.cue_count)
         layout.addLayout(search_bar)
         self.table = QTableWidget(0, 5)
@@ -80,8 +87,13 @@ class SubtitleEditor(QWidget):
         layout.addWidget(self.error)
         self.set_available(False)
 
+    def enable_flagged_repair(self, callback):
+        self.repair_enabled = True
+        self.repair_flagged.clicked.connect(callback)
+
     def set_available(self, available):
         self.import_srt.setEnabled(available)
+        self.repair_flagged.setEnabled(available)
         self.save.setEnabled(available)
         self.render.setEnabled(available)
         self.table.setEnabled(available)
@@ -107,20 +119,30 @@ class SubtitleEditor(QWidget):
         else:
             self.render.setText("Re-Render Video with Edited Subtitles")
         self.table.setRowCount(len(cues))
-        khmer_font = QFont()
-        khmer_font.setFamilies(list(FONTS))
+        fonts = {}
+        for column, language in enumerate(pair, 3):
+            fonts[column] = QFont()
+            fonts[column].setFamilies(subtitle_fonts(language)[:8])
         for row, cue in enumerate(cues):
             for column, text in enumerate((str(row + 1), format_time(cue.start), format_time(cue.end),
                                            cue.chinese, cue.khmer)):
                 item = QTableWidgetItem(text)
                 if column == 0:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                if column == 4:
-                    item.setFont(khmer_font)
+                if column in fonts:
+                    item.setFont(fonts[column])
                 self.table.setItem(row, column, item)
         self.dirty = False
         self.loading = False
         self.set_available(job is not None)
+        self.repair_flagged.setVisible(self.repair_enabled and pair[1] == "km" and any(
+            re.search(r"[\u0e00-\u0eff\u3400-\u9fff]", cue.khmer)
+            or (any(char.isalpha() for char in cue.chinese) and any(char.isalpha() for char in cue.khmer)
+                and not re.search(r"[\u1780-\u17a2]", cue.khmer))
+            or (re.search(r"[\u3400-\u9fff]", cue.chinese) and len(cue.khmer) > max(24, 6 * len(cue.chinese)))
+            or re.search(r"(.{6,80}?)(?:\s*\1){2}", cue.khmer, re.DOTALL)
+            for cue in cues
+        ))
         if cues and self.table.currentRow() < 0:
             self.table.setCurrentCell(0, 3)
         self.filter_cues()

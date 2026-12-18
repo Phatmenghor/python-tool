@@ -434,3 +434,50 @@ def test_import_translated_srt_preserves_source_and_timing(window, tmp_path):
     assert editor.collect() == [Cue(0, 1000, "你想吃我們嗎", text)]
     assert editor.dirty
     editor.dirty = False
+
+
+def test_live_voice_render_and_save_progress(window, qtbot, tmp_path):
+    window.add_sources(tmp_path, [make_file(tmp_path, "movie.mp4")])
+    window.current_id = 0
+    window.open_monitor(0)
+    monitor = window.job_monitors[0]
+    window.activity.open_window()
+    window.on_progress("Synthesizing Voice", 75)
+    window.on_activity("Generating translated narration", 29, 115)
+    assert "29/115 cues" in window.table.cellWidget(0, 5).format()
+    for panel in (monitor, window.activity):
+        assert panel.stage_progress.value() == 25
+        assert panel.progress.value() == 75
+        assert "Current cue #30" in panel.cues.text()
+    window.on_progress("Rendering Video", 84)
+    assert not monitor.stage_progress.isVisible()
+    assert "Voice" not in monitor.detail.text()
+    window.on_activity("Rendering output 1 of 1", 90, 300)
+    assert monitor.stage_progress.value() == 30
+    assert "1:30 / 5:00" in window.activity.detail.text()
+    assert "Voice\nDone" in monitor.steps[3][2].text()
+    assert "Render\nIn progress" in monitor.steps[4][2].text()
+    window.on_progress("Saving Files", 99)
+    window.on_activity("Saving output files", 1, 1)
+    assert monitor.progress.value() == 99
+    assert monitor.stage_progress.value() == 100
+    window.on_progress("Completed", 100)
+    assert not monitor.stage_progress.isVisible()
+    assert not window.activity.stage_progress.isVisible()
+    window.current_id = None
+
+
+def test_eta_uses_only_work_since_resume_and_resets_per_stage():
+    from app.widgets.progress import WorkProgress
+
+    work = WorkProgress()
+    work.record("Translating subtitle cues", 100, 115, 5)
+    assert "ETA" not in work.timing(8)
+    work.record("Translating subtitle cues", 103, 115, 11)
+    assert "30.0 cues/min" in work.timing(11)
+    assert "ETA ≈ 0:24" in work.timing(11)
+    work.record("Rendering output 1 of 1", 0, 120, 12)
+    assert "ETA" not in work.timing(12)
+    assert "Last update 6s ago" in work.timing(18)
+    work.record("Rendering output 1 of 1", 30, 120, 27)
+    assert "2.00× playback" in work.timing(27)

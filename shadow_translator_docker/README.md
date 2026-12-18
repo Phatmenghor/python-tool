@@ -2,6 +2,16 @@
 
 Shadow Translator uses the native desktop window and runs media processing in Docker. Qwen through local Ollama handles translation. Chinese to Khmer is selected initially. The source can also be auto-detected, and the language selectors support English, Thai, Vietnamese, Japanese, Korean, French, Spanish, Chinese and Khmer. Google and paid cloud translation providers are absent.
 
+## Portable Docker edition
+
+For a new machine without Python or Qt, copy the sibling `Shadow-Translator-Portable` folder and use its launcher. It contains both the desktop and the worker. From this development directory, run `python3 scripts/package_portable.py` after changing the original source to refresh the portable copies. The release folder has its own Dockerfile, boot scripts, Compose file and integration check.
+
+## One-click Mac startup
+
+Double-click `Start-Shadow-Translator.command`. Docker Desktop opens automatically if needed. The Compose group `shadow_translator_docker` runs Ollama and starts temporary workers for setup and translation. Workers exit when their jobs finish. The launcher records its latest run in `data/startup.log`.
+
+On startup the worker shares all installed Noto faces (including other scripts, symbols and math) through `data/desktop-fonts` and checks subtitle rendering across all nine languages. The desktop registers the fonts for this process only. Open **Settings & Subtitle Style** to choose a font. The matching Sans and Serif families appear first for the target language. Switching languages adapts the default Sans or Serif face while retaining custom selections. Additional scripts support mixed text and do not add translation languages. Use `./start.sh verify` after changing Docker dependencies to rebuild the images and run the full worker tests.
+
 ## Shell launcher
 
 From the parent `tool-downlaod` directory on macOS, run:
@@ -16,7 +26,7 @@ From the parent `tool-downlaod` directory on macOS, run:
 ./shadow_translator_docker/start.sh stop
 ```
 
-Inside `shadow_translator_docker`, run `./start.sh` with the same commands. The default launcher validates and tests the worker image, starts Ollama, waits for a local Qwen model and opens the existing **PySide6 desktop application**. It stops the browser-facing app container if it was running. The native window uses your local Python/PySide6 environment. Whisper, Qwen and the FFmpeg/Khmer-font rendering stack run in Docker. Select inputs and output folders in the desktop window as before. Docker desktop mode exports one burned-in MP4 per video, or one translated SRT for audio and subtitle inputs. Enable **Translated voiceover (online)** to replace the original audio with translated speech in that same MP4. This uses the online Edge speech service. **Preview MP4** opens the saved export in the desktop player.
+Inside `shadow_translator_docker`, run `./start.sh` with the same commands. The default launcher checks the cached worker image or builds it on first use, starts Ollama, waits for a local Qwen model and opens the existing **PySide6 desktop application**. The native window uses your local Python/PySide6 environment. Whisper, Qwen and the FFmpeg/Khmer-font rendering stack run in Docker. Select inputs and output folders in the desktop window as before. Docker desktop mode exports one burned-in MP4 per video, or one translated SRT for audio and subtitle inputs. Enable **Translated voiceover** to replace the original audio with translated speech in that same MP4. By default Edge speech is tried first. Khmer can fall back to the cached MMS model. Set `SHADOW_OFFLINE_KHMER_TTS=only` to skip Edge for Khmer. The offline model uses one voice. The original soundtrack (music, ambience, effects) is kept and automatically ducked under the translated voice; set `SHADOW_DUCK_ORIGINAL=0` to replace it instead. Each cue's voice is matched to the original speaker by pitch (male, female or child voice; disable with `SHADOW_MATCH_VOICES=0`). Clips are loudness-leveled and faded, may use the silent gap after a cue instead of being rushed, and when dubbing, translation prompts carry a per-cue speaking-time budget so the spoken line fits naturally. **Preview MP4** opens the saved export in the desktop player.
 
 From the parent directory, `./start.sh translator` also opens the desktop app with Docker processing. Set `SHADOW_START_TIMEOUT` to change the default 30-minute startup readiness timeout. On Windows, use Git Bash with the desktop virtual environment. 
 

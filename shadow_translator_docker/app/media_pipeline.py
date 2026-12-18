@@ -6,18 +6,21 @@ from pathlib import Path, PureWindowsPath
 import os
 import platform
 from queue import Empty, SimpleQueue
+import signal
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Condition, Thread
 import time
 
+from .work_estimate import Estimate
 from .config import VIDEO, write_json
 from .srt_utils import Cue, ass_text, load_project, project_path, read_srt, save_project, write_srt
-from .translator_engine import OllamaTranslator, create_translator, process_flags, subtitle_warnings
+from .translator_engine import OllamaTranslator, create_translator, installed_models, process_flags, resolve_model, subtitle_warnings
 
 from .languages import LANGUAGES, language_name, narration_voice
 from .narration import VoiceoverUnavailable, build_narration
+from .speaker_voice import detect_speakers
 
 EVEN_FRAME = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
 
@@ -30,10 +33,15 @@ class Control:
     def __init__(self):
         self.condition = Condition()
         self.paused = False
+        self.pause_seconds = 0.0
         self.cancelled = False
 
     def pause(self, state):
         with self.condition:
+            if state and not self.paused:
+                self.pause_start = time.monotonic()
+            elif self.paused and not state:
+                self.pause_seconds += time.monotonic() - self.pause_start
             self.paused = state
             self.condition.notify_all()
 
@@ -83,17 +91,26 @@ def filter_escape(path):
     return escape(option, "\\'[],; \t")
 
 
-def hard_sub_command(source, subtitles, target, fonts_dir=None, *, narration=None):
-    expression = f"subtitles=filename={filter_escape(subtitles)}"
+def hard_sub_command(source, subtitles, target, fonts_dir=None, *, narration=None, mix_original=False):
+    expression = f"ass=filename={filter_escape(subtitles)}:shaping=complex"
     if fonts_dir:
         expression += f":fontsdir={filter_escape(fonts_dir)}"
     inputs = ["-i", str(source)]
     if narration:
         inputs.extend(["-i", str(narration)])
     audio = "1:a:0" if narration else "0:a:0?"
+    if narration and mix_original:
+        # Retain music and ambience in silent intervals. The narration defines the duration.
+        graph = ("[1:a]aresample=48000,asplit=2[key][voice];"
+                 "[0:a]aresample=48000,volume=0.30[bed];"
+                 "[bed][key]sidechaincompress=threshold=0.01:ratio=14:attack=8:release=450[ducked];"
+                 "[voice]volume=1.25[loud];[loud][ducked]amix=inputs=2:duration=first:normalize=0,"
+                 "alimiter=limit=0.95:level=0:latency=1[mix]")
+        inputs.extend(["-filter_complex", graph])
+        audio = "[mix]"
     return [*inputs, "-map", "0:V:0", "-map", audio, "-vf", f"{expression},{EVEN_FRAME}",
             "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(target)]
+            "-c:a", "aac", "-b:a", "96k" if narration else "192k", "-movflags", "+faststart", str(target)]
 
 
 def soft_sub_command(source, subtitles, target, language="km"):
@@ -169,10 +186,20 @@ class FFmpeg:
             reader = Thread(target=read_lines, daemon=True)
             reader.start()
             recent = []
+            font_warnings = set()
             last_line = time.monotonic()
             try:
                 while True:
                     self.control.check_cancel()
+                    if self.control.paused:
+                        if os.name == "posix":
+                            process.send_signal(signal.SIGSTOP)
+                        try:
+                            self.control.checkpoint()
+                        finally:
+                            if os.name == "posix":
+                                process.send_signal(signal.SIGCONT)
+                        last_line = time.monotonic()
                     try:
                         line = messages.get(timeout=0.2)
                     except Empty:
@@ -185,9 +212,16 @@ class FFmpeg:
                     key, sep, value = line.partition("=")
                     if sep and key == "out_time_us" and duration and value.lstrip("-").isdigit():
                         on_progress(max(0, min(1, int(value) / (duration * 1_000_000))))
+                    elif duration and key in ("fps", "speed"):
+                        self.log(f"FFmpeg {key}={value.strip()}")
                     elif not (sep and key.replace("_", "").replace("0", "").isalnum() and " " not in key):
                         if line:
                             recent = (recent + [line])[-12:]
+                            diagnostic = line.partition("] ")[2]
+                            if diagnostic.startswith(("Glyph ", "fontselect: failed to find any fallback with glyph ")):
+                                if diagnostic in font_warnings:
+                                    continue
+                                font_warnings.add(diagnostic)
                             self.log(line)
                 if process.wait(timeout=10) != 0:
                     raise RuntimeError("FFmpeg failed. " + " ".join(recent[-4:]))
@@ -218,6 +252,22 @@ def decode_waveform(source, control, on_samples=lambda _count: None):
     if not samples:
         raise RuntimeError("No decodable audio was found in this file.")
     return np.frombuffer(samples, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def speech_end_ms(start, end, words):
+    """Ignore a zero-length Whisper token stranded after a long silence."""
+    if not words or end - start < 3000:
+        return end
+    tail = words[-1]
+    if tail.start is None or tail.end is None or tail.start != tail.end or round(tail.end * 1000) != end:
+        return end
+    for word in reversed(words[:-1]):
+        if word.start is not None and word.end is not None and word.end > word.start:
+            last = round(word.end * 1000)
+            if start < last <= end - 3000:
+                return last
+            break
+    return end
 
 
 class Whisper:
@@ -259,6 +309,7 @@ class Whisper:
                     start = max(0, round(segment.start * 1000))
                     end = max(start + 1, round(segment.end * 1000))
                     if segment.text.strip():
+                        end = speech_end_ms(start, end, segment.words)
                         cues.append(Cue(start, end, segment.text.strip()))
                     for word in segment.words or ():
                         if word.start is not None and word.end is not None:
@@ -267,6 +318,9 @@ class Whisper:
                     progress_duration = duration or details.duration
                     update(min(1, segment.end / progress_duration) if progress_duration else 0)
                     activity("Recognizing speech", round(segment.end), round(progress_duration) if progress_duration else -1)
+                if duration:
+                    update(1)
+                    activity("Recognizing speech", round(duration), round(duration))
                 return cues, words
             except (RuntimeError, OSError) as error:
                 if device != "cuda":
@@ -285,16 +339,50 @@ class Pipeline:
         self.percent = 0
         self.activity = activity
         self.last_stage = None
+        self.current_cue = 0
         self.last_work = ("", -1, -1)
         self.work_time = 0.0
+        self.estimate = Estimate()
+
+    def measure(self, stage, done, total):
+        self.estimate.paused = self.control.pause_seconds
+        self.update(stage, self.estimate.observe(stage, done, total))
+
+    def plan(self, count, duration, translate):
+        video = self.settings.hard or self.settings.soft
+        voice = self.settings.dubbing and self.settings.hard
+        self.estimate.plan = {
+            "Translating": translate,
+            "Synthesizing Voice": count if voice else 0,
+            "Synchronizing Audio": count if voice else 0,
+            "Rendering Video": duration if video else 0,
+        }
 
     def report_work(self, label, done=-1, total=-1):
         now = time.monotonic()
         event = (label, done, total)
-        urgent = label != self.last_work[0] or (total > 0 and done >= total)
+        urgent = (label != self.last_work[0] or (total > 0 and done >= total)
+                  or label in {"Translating subtitle cues", "Generating translated narration",
+                               "Repairing flagged subtitles", "Saving output files"})
         if event != self.last_work and (urgent or now - self.work_time >= 0.12):
             self.last_work, self.work_time = event, now
             self.activity(*event)
+
+    def run_media(self, args, duration, stage, label, *, cwd=None, index=0, count=1):
+        # Use FFmpeg output timestamps. Only mark the last second after successful exit.
+        seconds = max(1, round(duration)) if duration else -1
+
+        def report(ratio):
+            self.measure(stage, (index + ratio) * duration, count * duration)
+            if seconds > 0:
+                self.report_work(label, min(seconds - 1, int(ratio * duration)), seconds)
+
+        self.measure(stage, index * duration, count * duration)
+        self.report_work(label, 0, seconds)
+        self.ffmpeg.run(args, cwd=cwd, duration=duration, on_progress=report)
+        if seconds > 0:
+            self.report_work(label, seconds, seconds)
+        self.measure(stage, (index + 1) * duration, count * duration)
 
     def update(self, stage, percent):
         percent = max(self.percent, min(99, round(percent)))
@@ -302,12 +390,14 @@ class Pipeline:
             self.last_stage, self.percent = stage, percent
             self.stage(stage, percent)
 
-    def run(self, source, base, edited=None, *, source_identity=None, retranslate=False):
+    def run(self, source, base, edited=None, *, source_identity=None, retranslate=False, repair_flagged=False):
         self.percent = 0
         self.last_stage = None
         self.control.checkpoint()
         source_code, target_code = self.settings.source_language, self.settings.target_language
         base.parent.mkdir(parents=True, exist_ok=True)
+        self.estimate = Estimate(base.parent / ".shadow-rates.json")
+        self.update("Preparing input", 0)
         identity = source_identity or source
         review = project_path(base, (source_code, target_code))
         transcription_stage = f"Transcribing {source_code.upper()}" if source_code != "auto" else "Transcribing"
@@ -336,8 +426,11 @@ class Pipeline:
                 if resumed:
                     cues, words, translated_count, asr_language = resumed
                     if retranslate:
-                        cues = [Cue(cue.start, cue.end, cue.chinese) for cue in cues]
+                        cues = [replace(cue, khmer="") for cue in cues]
                         translated_count = 0
+                    self.log("Using cached transcription")
+                    if translated_count == len(cues) and translated_count:
+                        self.log("Using saved translation")
                     self.log(f"Reusing saved Whisper transcript ({asr_language}, {len(cues):,} cues).")
                     if retranslate:
                         self.log("Starting a fresh translation from cue #1.")
@@ -346,50 +439,62 @@ class Pipeline:
                 elif subtitle_input:
                     cues, words = read_srt(source), []
                 else:
-                    self.update("Extracting Audio", 2)
+                    self.update("Extracting Audio", 0)
                     self.report_work("Opening media")
                     info = self.ffmpeg.probe(source)
                     self.metadata(info)
                     if not info.has_audio:
                         raise ValueError("The input does not contain an audio stream.")
+                    self.estimate.plan["Unmeasured transcript"] = 1
                     speech_input = source
                     if self.ffmpeg.ffmpeg:
                         speech_input = temporary / "speech.wav"
-                        self.report_work("Extracting audio")
-                        self.ffmpeg.run(extract_audio_command(source, speech_input), duration=info.duration,
-                                        on_progress=lambda ratio: self.update("Extracting Audio", 2 + ratio * 10))
+                        self.run_media(extract_audio_command(source, speech_input), info.duration,
+                                       "Extracting Audio", "Extracting audio")
                     else:
                         self.log("Reading the original audio directly with the app’s built-in decoder.")
-                    self.update(transcription_stage, 12)
+                    self.update(transcription_stage, 0)
                     cues, words = self.whisper.transcribe(
                         speech_input, self.settings.model, info.duration, self.control,
-                        lambda ratio: self.update(transcription_stage, 12 + ratio * 38), self.log,
+                        lambda ratio: self.measure(transcription_stage, ratio * info.duration, info.duration), self.log,
                         language=source_code, activity=self.report_work)
                 if not cues:
                     raise ValueError("No speech or subtitle cues were found.")
-                self.update(translation_stage, 50 + translated_count / len(cues) * 22)
-                self.report_work("Translating subtitle cues", translated_count, len(cues))
+                if info is None and not subtitle_input:
+                    info = self.ffmpeg.probe(source)
+                    self.metadata(info)
+                self.plan(len(cues), info.duration if info else 0, len(cues) - translated_count)
+                self.update(translation_stage, self.percent)
+                self.estimate.observe("Translating", translated_count, len(cues))
                 self.save_work(work_file, identity, fingerprint, asr_language, translation, cues, words, translated_count)
                 translator = None
                 try:
                     if source_code != target_code:
                         def log_translation(message):
-                            self.log(f"{message} · Cue #{translated_count + 1:,}/{len(cues):,}")
+                            self.log(f"{message} · Cue #{self.current_cue:,}/{len(cues):,}")
 
                         translator = create_translator(self.settings, self.control.checkpoint, log_translation)
+                    if isinstance(translator, OllamaTranslator):
+                        self.repair_cues(cues, translated_count, translator)
+                    self.report_work("Translating subtitle cues", translated_count, len(cues))
                     for index in range(translated_count, len(cues)):
                         self.control.checkpoint()
+                        self.current_cue = index + 1
                         cue = cues[index]
+                        self.log(f"Cue #{index+1} · {cue.chinese}")
                         if isinstance(translator, OllamaTranslator):
                             before = tuple(item.chinese for item in cues[max(0, index - 2):index] if cue.start - item.end < 8000)
                             after = tuple(item.chinese for item in cues[index + 1:index + 3] if item.start - cue.end < 8000)
-                            text = translator.translate_cue(cue.chinese, before, after)
+                            text = translator.translate_cue(cue.chinese, before, after,
+                                                            duration_ms=cue.end - cue.start if self.settings.dubbing else None)
                         else:
                             text = translator.translate(cue.chinese) if translator else cue.chinese
-                        cues[index] = Cue(cue.start, cue.end, cue.chinese, text)
+                        self.log(f"Cue #{index+1} · {cue.chinese} → {text}")
+                        cues[index] = replace(cue, khmer=text)
                         translated_count = index + 1
                         self.report_work("Translating subtitle cues", translated_count, len(cues))
-                        self.update(translation_stage, 50 + translated_count / len(cues) * 22)
+                        self.estimate.paused = self.control.pause_seconds
+                        self.update(translation_stage, self.estimate.observe("Translating", translated_count, len(cues)))
                         if translated_count % 8 == 0:
                             self.save_work(work_file, identity, fingerprint, asr_language, translation, cues, words, translated_count)
                 finally:
@@ -397,6 +502,8 @@ class Pipeline:
                     if hasattr(translator, "close"):
                         translator.close()
             else:
+                self.log("Using cached transcription")
+                self.log("Using saved translation")
                 cues = list(edited)
                 words = []
                 if review.is_file():
@@ -407,10 +514,24 @@ class Pipeline:
                 if not cues:
                     raise ValueError("Add at least one valid subtitle cue.")
             self.control.checkpoint()
-            if edited is None and source_code != target_code:
+            if edited is not None and repair_flagged and source_code != target_code:
+                self.update(translation_stage, self.percent)
+                translator = create_translator(self.settings, self.control.checkpoint, self.log)
+                self.repair_cues(cues, len(cues), translator)
+            if source_code != target_code:
+                self.update("Reviewing translation", self.percent)
+                self.report_work("Reviewing subtitles", 0, len(cues))
                 flagged = 0
                 for index, cue in enumerate(cues, 1):
+                    self.control.checkpoint()
+                    self.report_work("Reviewing subtitles", index, len(cues))
                     warnings = subtitle_warnings(cue.chinese, cue.khmer, target_code)
+                    if cue.end <= cue.start or cue.start < 0 or (index > 1 and cues[index - 2].end > cue.start):
+                        warnings.append("invalid or overlapping timestamps")
+                    if cue.end - cue.start > 8000:
+                        warnings.append("long subtitle duration, check word timing")
+                    if index > 1 and cue.khmer == cues[index - 2].khmer and cue.chinese != cues[index - 2].chinese:
+                        warnings.append("different source lines share the same translation")
                     if warnings:
                         flagged += 1
                         self.log(f"Review cue #{index}: {'; '.join(warnings)}.")
@@ -418,7 +539,24 @@ class Pipeline:
                     self.log(f"Subtitle review: {flagged} of {len(cues)} cues flagged. Open Subtitle Review to check them.")
             save_project(review, identity, cues, words)
             outputs = self.render(source, base, temporary, cues, info)
+            self.estimate.save()
             return Result(outputs, review)
+
+    def repair_cues(self, cues, count, translator):
+        flagged = [index for index in range(count)
+                   if subtitle_warnings(cues[index].chinese, cues[index].khmer, self.settings.target_language)]
+        if flagged:
+            self.report_work("Repairing flagged subtitles", 0, len(flagged))
+        for done, index in enumerate(flagged, 1):
+            self.control.checkpoint()
+            self.current_cue = index + 1
+            self.log(f"Repairing cue #{index + 1:,} · {done}/{len(flagged)} flagged")
+            cue = cues[index]
+            before = tuple(item.chinese for item in cues[max(0, index - 2):index])
+            after = tuple(item.chinese for item in cues[index + 1:index + 3])
+            text = translator.translate_cue(cue.chinese, before, after, previous=cue.khmer)
+            cues[index] = replace(cue, khmer=text)
+            self.report_work("Repairing flagged subtitles", done, len(flagged))
 
     def read_saved_transcript(self, base, identity, input_mtime, source_code, target_code):
         for language in dict.fromkeys((source_code, "auto")):
@@ -457,7 +595,7 @@ class Pipeline:
                     done = data["done"]
                     if candidate == path and data.get("translation") == translation and type(done) is int and 0 <= done <= len(cues):
                         return cues, words, done, asr_language
-                    return [Cue(cue.start, cue.end, cue.chinese) for cue in cues], words, 0, asr_language
+                    return [replace(cue, khmer="") for cue in cues], words, 0, asr_language
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
                     continue
         return None
@@ -476,7 +614,11 @@ class Pipeline:
             info = self.ffmpeg.probe(source)
             self.metadata(info)
         video = bool(info and info.has_video and source.suffix.lower() in VIDEO)
-        self.update("Rendering Video" if video and (settings.hard or settings.soft) else "Exporting Subtitles", 72)
+        self.plan(len(cues), info.duration if video else 0, 0)
+        if video and settings.hard and settings.dubbing:
+            self.measure("Synthesizing Voice", 0, len(cues))
+        else:
+            self.update("Rendering Video" if video and (settings.hard or settings.soft) else "Exporting Subtitles", self.percent)
         self.report_work("Preparing exports")
         if (video and settings.soft) and not any(cue.khmer.strip() for cue in cues):
             raise ValueError("The selected subtitle track requires at least one translated cue.")
@@ -511,20 +653,59 @@ class Pipeline:
                 if settings.dubbing:
                     if not any(cue.khmer.strip() for cue in cues):
                         raise ValueError("Translate the subtitles before creating narration.")
-                    self.update("Synthesizing Voice", 72)
                     self.report_work("Generating translated narration", 0, len(cues))
 
                     def voice_progress(ratio):
-                        self.update("Synthesizing Voice", 72 + ratio * 12)
+                        self.measure("Synthesizing Voice", round(ratio * len(cues)), len(cues))
                         self.report_work("Generating translated narration", round(ratio * len(cues)), len(cues))
 
+                    def sync(done, total):
+                        self.measure("Synchronizing Audio", done, total)
+                        self.report_work("Synchronizing clips", done, total)
+
+                    shortener = None
+                    shortening_available = True
+
+                    def shorten(text, limit):
+                        nonlocal shortener, shortening_available
+                        if not shortening_available:
+                            return ""
+                        if shortener is None:
+                            model = resolve_model(settings.llm_model, installed_models(target_language=target_code),
+                                                  target_language=target_code)
+                            shortener = create_translator(replace(settings, llm_model=model), self.control.checkpoint, self.log)
+                        try:
+                            candidate = shortener.shorten_narration(text, limit)
+                        except (TimeoutError, ConnectionError) as error:
+                            shortening_available = False
+                            self.log(f"Voice shortening unavailable ({error}). Review long cues before retrying.")
+                            return ""
+                        if 0 < len(candidate) < len(text) and not subtitle_warnings(text, candidate, target_code):
+                            return candidate
+                        return ""
+
+                    speakers = None
+                    if info.has_audio and os.getenv("SHADOW_MATCH_VOICES", "1") != "0":
+                        try:
+                            original = temporary / "original-speech.wav"
+                            self.run_media(extract_audio_command(source, original), info.duration,
+                                           "Synthesizing Voice", "Matching voices to speakers")
+                            speakers = detect_speakers(original, cues)
+                            found = sorted({label for label in speakers if label})
+                            if found:
+                                self.log("Matched narration voices to original speakers: " + ", ".join(found) + ".")
+                        except Exception as error:  # voice matching is an enhancement, never fatal
+                            self.log(f"Speaker matching skipped: {error}")
+                            speakers = None
                     try:
                         narration = build_narration(cues, info, narration_voice(settings), temporary,
-                                                    self.ffmpeg, self.control, voice_progress)
+                                                    self.ffmpeg, self.control, voice_progress, shorten=shorten, sync=sync,
+                                                    speakers=speakers)
                     except VoiceoverUnavailable as error:
                         audio = "Original audio kept." if info.has_audio else "The source has no audio."
                         self.log(f"Voiceover unavailable: {error} {audio} The subtitled MP4 will still be saved.")
-                return hard_sub_command(source, Path(ass.name), file, fonts_dir, narration=narration)
+                return hard_sub_command(source, Path(ass.name), file, fonts_dir, narration=narration,
+                                        mix_original=info.has_audio and os.getenv("SHADOW_DUCK_ORIGINAL", "1") != "0")
 
             renders.append((prepare_video, file, f".hard-{target_code}.mp4"))
         if video and settings.soft:
@@ -533,18 +714,28 @@ class Pipeline:
             soft = temporary / "soft.mp4"
             renders.append((lambda: soft_sub_command(source, srt, soft, target_code), soft, f".soft-{target_code}.mp4"))
         for index, (command, path, suffix) in enumerate(renders):
-            width = 27 / len(renders)
-            offset = 72 + index * width
             args = command()
-            offset = self.percent if settings.dubbing else offset
-            width = 99 - offset if settings.dubbing else width
-            self.update("Rendering Video", offset)
-            self.report_work(f"Rendering output {index + 1} of {len(renders)}")
-            self.ffmpeg.run(args, cwd=temporary, duration=info.duration,
-                            on_progress=lambda ratio: self.update("Rendering Video", offset + ratio * width))
+            self.run_media(args, info.duration, "Rendering Video", f"Rendering output {index + 1} of {len(renders)}",
+                           cwd=temporary, index=index, count=len(renders))
             exports.append((path, suffix))
         self.control.checkpoint()
         final = []
+        self.update("Validating output", self.percent)
+        self.report_work("Checking outputs", 0, len(exports))
+        for index, (path, suffix) in enumerate(exports, 1):
+            self.control.checkpoint()
+            if not path.stat().st_size:
+                raise ValueError(f"Empty export: {path.name}")
+            if suffix.endswith(".mp4"):
+                check = self.ffmpeg.probe(path)
+                if not check.has_video or (info.has_audio and not check.has_audio) or (
+                        info.duration and abs(check.duration - info.duration) > 1):
+                    raise ValueError("Export validation failed. Check video, audio and duration.")
+            elif len(read_srt(path)) != len(cues):
+                raise ValueError(f"Subtitle count changed in {path.name}")
+            self.report_work("Checking outputs", index, len(exports))
+        self.control.checkpoint()
+        self.update("Saving Files", self.percent)
         self.report_work("Saving output files", 0, len(exports))
         for path, suffix in exports:
             target = base.with_name(base.name + suffix)

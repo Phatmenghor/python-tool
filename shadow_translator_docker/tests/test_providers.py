@@ -23,6 +23,7 @@ def test_model_selection_prefers_family_then_size():
 
 def test_chat_uses_internal_host_and_disables_thinking(monkeypatch):
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama:11434")
+    monkeypatch.delenv("SHADOW_QWEN_TIMEOUT", raising=False)
     with patch("app.translator_engine.HTTPConnection") as connect:
         channel = connect.return_value
         channel.getresponse.return_value = Mock(status=200, read=lambda: json.dumps({
@@ -85,3 +86,16 @@ def test_khmer_translation_uses_adjacent_dialogue_as_context_only():
         "previous_cues": ["別怕"], "current_cue": "你想吃我們嗎", "next_cues": ["快跑"],
     }
     assert second[1]["content"] == "你好"
+
+
+def test_slow_cpu_timeout_only_changes_inference(monkeypatch):
+    monkeypatch.setenv("SHADOW_QWEN_TIMEOUT", "360")
+    with patch("app.translator_engine.HTTPConnection") as connect:
+        connect.return_value.getresponse.return_value = Mock(status=200, read=lambda: b"{}")
+        ollama_request("/api/chat", {"model": "qwen3:8b"})
+        assert connect.call_args.kwargs["timeout"] == 360
+        ollama_request("/api/tags")
+        assert connect.call_args.kwargs["timeout"] == 5
+    monkeypatch.setenv("SHADOW_QWEN_TIMEOUT", "0")
+    with pytest.raises(ValueError, match="SHADOW_QWEN_TIMEOUT"):
+        ollama_request("/api/chat", {})

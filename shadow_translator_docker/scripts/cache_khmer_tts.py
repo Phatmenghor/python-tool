@@ -14,10 +14,19 @@ def main():
         print("Installing CPU-only PyTorch and transformers...", flush=True)
         subprocess.check_call([
             sys.executable, "-m", "pip", "install", "--no-cache-dir",
-            "--index-url", "https://download.pytorch.org/whl/cpu", "torch>=2.6",
+            "--index-url", "https://download.pytorch.org/whl/cpu", "torch==2.8.0",
         ])
         subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "transformers>=4.48,<5"])
         from transformers import AutoTokenizer, VitsModel
+
+    try:
+        AutoTokenizer.from_pretrained(MODEL, local_files_only=True)
+        VitsModel.from_pretrained(MODEL, local_files_only=True)
+    except OSError:
+        pass
+    else:
+        print(f"Offline Khmer TTS model ready from cache: {MODEL}", flush=True)
+        return
 
     print(f"Caching offline Khmer TTS model: {MODEL}", flush=True)
     AutoTokenizer.from_pretrained(MODEL)

@@ -182,3 +182,19 @@ def test_offline_translator_uses_cached_model_and_chinese_scripts():
     assert model.generate.call_args.kwargs["max_new_tokens"] == 32
     assert transformers.AutoTokenizer.from_pretrained.call_args.kwargs["local_files_only"]
     assert transformers.AutoModelForSeq2SeqLM.from_pretrained.call_args.kwargs["local_files_only"]
+
+
+@pytest.mark.parametrize("speaker", [None, "", "narrator"])
+def test_worker_review_speaker_survives_desktop_edits(tmp_path, speaker):
+    source = tmp_path / "video.webm"
+    review = tmp_path / "video.shadow.json"
+    item = dict(start=100, end=900, chinese="你好", khmer="សួស្តី")
+    if speaker is not None:
+        item["speaker"] = speaker
+    review.write_text(json.dumps({"source": str(source), "cues": [item]}))
+    cue, = load_project(review, source)
+    edited = edited_cue(cue, format_time(100), format_time(950), cue.chinese, "សួស្តី!")
+    save_project(review, source, [edited], [])
+    saved, = load_project(review, source)
+    assert saved.speaker == (speaker or "")
+    assert saved.khmer == "សួស្តី!"

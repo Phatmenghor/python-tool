@@ -1,0 +1,8 @@
+*
+!worker/
+!worker/**
+!ui/
+!ui/**
+!boot.sh
+!requirements-ui.txt
+**/__pycache__

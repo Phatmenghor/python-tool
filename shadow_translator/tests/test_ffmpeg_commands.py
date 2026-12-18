@@ -187,7 +187,7 @@ def test_mocked_video_pipeline_and_edit_render(tmp_path):
     pipeline = Pipeline(settings, Control(), lambda *event: stages.append(event), lambda _: None, whisper)
     pipeline.ffmpeg = MagicMock()
     pipeline.ffmpeg.probe.return_value = MediaInfo(1.5, True, True)
-    pipeline.ffmpeg.run.side_effect = lambda argv, **_: Path(argv[-1]).touch()
+    pipeline.ffmpeg.run.side_effect = lambda argv, **_: Path(argv[-1]).write_bytes(b"mock media")
     provider = MagicMock()
     provider.translate.return_value = "សួស្តី"
     source, base = tmp_path / "clip.mp4", tmp_path / "out" / "clip.mp4"
@@ -195,7 +195,8 @@ def test_mocked_video_pipeline_and_edit_render(tmp_path):
         result = pipeline.run(source, base)
     assert {p.name for p in result.files} == {"clip.mp4.zh.srt", "clip.mp4.km.srt", "clip.mp4.zh-km.srt",
                                              "clip.mp4.hard-km.mp4", "clip.mp4.soft-km.mp4"}
-    assert {stage for stage, _ in stages} == {"Extracting Audio", "Transcribing ZH", "Translating → KM", "Rendering Video"}
+    assert {stage for stage, _ in stages} == {"Extracting Audio", "Transcribing ZH", "Translating → KM", "Rendering Video",
+                                                "Preparing exports", "Validating output", "Saving Files"}
     assert [percent for _, percent in stages] == sorted(percent for _, percent in stages)
     translate.assert_called_once()
     with patch("app.media_pipeline.create_translator") as translate:

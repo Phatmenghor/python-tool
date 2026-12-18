@@ -9,7 +9,7 @@ usage() {
 Usage: ./start.sh [start|check|verify|logs|status|stop|pull-model] [--gpu]
 
   start       Verify, start Docker and open the native desktop app (default)
-  check       Validate all Compose configurations, run host tests and check JS
+  check       Validate all Compose configurations, run host tests
   verify      Validate Compose, build, run tests and smoke-test a temporary container
   logs        Follow the app, Ollama and initializer logs
   status     Show service status
@@ -45,25 +45,34 @@ compose() {
     if [ "$gpu" -eq 1 ]; then
         set -- -f docker-compose.gpu.yml "$@"
     fi
+    if [ -f docker-compose.tts.yml ]; then
+        set -- -f docker-compose.tts.yml "$@"
+    fi
     docker compose -f docker-compose.yml "$@"
 }
 
 validate() {
     docker compose -f docker-compose.yml config --quiet
     docker compose -f docker-compose.yml -f docker-compose.gpu.yml config --quiet
-    printf '%s\n' "Base and GPU Compose configurations are valid."
+    compose --profile worker config --quiet
+    printf '%s\n' "Base, GPU and selected worker Compose configurations are valid."
 }
 
 verify() {
         validate
-        compose run --rm --no-deps --build -T \
+        if [ -f docker-compose.tts.yml ]; then
+            docker compose -f docker-compose.yml build app
+        fi
+        compose build app
+        compose run --rm --no-deps -T \
             -v "$project_dir/tests:/opt/shadow/tests:ro" app sh -ec '
-                python -m pip install --quiet pytest
                 python -m pytest -v
                 ffmpeg -filters 2>&1 | grep subtitles
                 ffmpeg -encoders 2>&1 | grep libx264
                 ffprobe -version
-                fc-list | grep -i khmer
+                fc-list :charset=1780 family | grep -Fq "Noto Sans Khmer"
+                fc-list :charset=5982 family | grep -Fq "Noto Sans CJK"
+                python -m scripts.verify_subtitle_render
                 python -c "import av, faster_whisper, app.desktop_worker"
             '
 }
@@ -142,9 +151,31 @@ case "$action" in
             printf '%s\n' "Install PySide6 in the native desktop environment first. The media dependencies stay in Docker." >&2
             exit 1
         }
-        verify
-        compose --profile worker stop app
-        compose up -d ollama ollama-init
+        if [ "$(uname)" = Darwin ] && ! docker info >/dev/null 2>&1; then
+            open -a Docker
+            attempts=60
+            until docker info >/dev/null 2>&1; do
+                [ "$attempts" -gt 0 ] || { echo "Docker Desktop startup timed out."; exit 1; }
+                attempts=$((attempts - 1))
+                sleep 2
+            done
+        fi
+        validate
+        if ! docker image inspect shadow_translator_docker-app-tts:latest >/dev/null 2>&1; then
+            verify
+        fi
+        compose run --rm --no-deps -T app sh -ec '
+            python -m scripts.desktop_fonts
+            python -m scripts.verify_subtitle_render
+            python -c "import av, faster_whisper, app.desktop_worker"
+        '
+        compose up -d --wait ollama
+        compose run --rm --no-deps -T -e SHADOW_USE_CACHE=1 ollama-init
+        if [ -f docker-compose.tts.yml ]; then
+            if ! compose run --rm --no-deps -T khmer-tts-init; then
+                printf '%s\n' 'Warning: offline Khmer voice unavailable. Subtitle translation can still run.' >&2
+            fi
+        fi
         qwen_model=$(wait_ready)
         printf 'Ollama ready: %s\n' "$qwen_model"
         printf '%s\n' "Opening Shadow Translator desktop."

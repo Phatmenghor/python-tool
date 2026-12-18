@@ -94,7 +94,12 @@ def ollama_request(path, payload=None):
     if (url.scheme != "http" or url.hostname not in {"ollama", "host.docker.internal", "localhost", "127.0.0.1"}
             or url.username or url.password or url.path not in {"", "/"} or url.query or url.fragment):
         raise ValueError("OLLAMA_BASE_URL must point to a local HTTP Ollama server.")
-    connection = HTTPConnection(url.hostname, url.port or 11434, timeout=5 if payload is None else 120)
+    timeout = 5
+    if payload is not None:
+        timeout = int(os.getenv("SHADOW_QWEN_TIMEOUT", "120"))
+        if not 1 <= timeout <= 1800:
+            raise ValueError("SHADOW_QWEN_TIMEOUT must be 1 to 1800 seconds.")
+    connection = HTTPConnection(url.hostname, url.port or 11434, timeout=timeout)
     try:
         connection.request("GET" if payload is None else "POST", path,
                            json.dumps(payload) if payload is not None else None,
@@ -186,16 +191,38 @@ def strip_thinking(text):
     return re.sub(r"(?<!\w)/no_(?:think|translations?)\b", "", visible, flags=re.I).strip()
 
 
+# Glossary hints constrain ambiguous short lines without replacing dialogue.
+ZH_KM_TERMS = {
+    "狼": "ចចក", "牛": "គោ", "馬": "សេះ", "马": "សេះ", "驢": "លា", "驴": "លា",
+    "餓": "ឃ្លាន", "饿": "ឃ្លាន", "肉": "សាច់", "老先生": "លោកតា",
+    "父親": "ឪពុក", "父亲": "ឪពុក", "母親": "ម្តាយ", "母亲": "ម្តាយ",
+    "對不起": "សុំទោស", "对不起": "សុំទោស",
+}
+
+
+def glossary(text):
+    return {term: value for term, value in ZH_KM_TERMS.items() if term in text}
+
+
 def subtitle_warnings(source, target, target_language):
     warnings = []
+    if source.strip() and not target.strip():
+        warnings.append("empty translation")
     if target_language == "km" and any(char.isalpha() for char in source):
         if any(char.isalpha() for char in target) and not any("\u1780" <= char <= "\u17a2" for char in target):
             warnings.append("translation contains no Khmer letters")
+        if re.search(r"[A-Za-z]{2,}", target) and not re.search(r"[A-Za-z]{2,}", source):
+            warnings.append("unexpected Latin words in Khmer translation")
+        if re.search(r"\d", target) and not re.search(r"[\d一二三四五六七八九十百千萬万零兩两]", source):
+            warnings.append("translation adds a number")
         if re.search(r"[\u3400-\u9fff]", target):
             warnings.append("translation contains untranslated Chinese characters")
         if re.search(r"[\u0e00-\u0eff]", target):
             warnings.append("translation contains Thai or Lao characters")
     if target_language == "km" and re.search(r"[\u3400-\u9fff]", source):
+        missing = [term for term, value in glossary(source).items() if value not in target]
+        if missing:
+            warnings.append("check terminology for " + ", ".join(missing))
         if len(target) > max(24, 6 * len(source)):
             warnings.append(f"translation is unusually long ({len(target)} vs {len(source)} characters)")
     if re.search(r"(.{6,80}?)(?:\s*\1){2}", target, re.DOTALL):
@@ -210,30 +237,49 @@ class OllamaTranslator(Translator):
         self.model = model
         self.target = target
         self.context = ((), ())
+        self.budget = None
         self.prompt = translation_prompt(source, target)
         if target == "km":
             self.prompt += (
                 " Use standard written Khmer spelling and natural Cambodian dialogue. "
                 "Translate meaning directly and transliterate names into Khmer. "
+                "Keep speaker relationships, honorifics, emotion and consistent names across adjacent cues. "
+                "Write the way real people speak: conversational, idiomatic, with correct register for who is talking, never word-for-word. "
                 "Avoid invented words, unrelated details, and mixed Chinese or English text."
             )
         if source == "zh" and variant != VARIANTS[0]:
             self.prompt += f" The source dialogue uses {variant}."
 
-    def translate_cue(self, text, before=(), after=()):
+    def speaking_budget(self, duration_ms):
+        """Characters a natural voice can say in the cue's time slot."""
+        per_second = {"km": 13, "zh": 5, "ja": 7, "ko": 8, "th": 12}.get(self.target, 14)
+        return max(8, round(duration_ms / 1000 * per_second * 1.2))
+
+    def translate_cue(self, text, before=(), after=(), *, previous=None, duration_ms=None):
         self.context = before, after
+        self.budget = self.speaking_budget(duration_ms) if duration_ms else None
         try:
-            return self.translate(text)
+            return self.translate(text) if previous is None else self.repair_translation(text, previous)
         finally:
             self.context = ((), ())
+            self.budget = None
 
     def request(self, text):
         return self.request_subtitle(text)
 
     def request_subtitle(self, text, *, concise=False):
         prompt = self.prompt
+        if self.target == "km" and self.context != ((), ()):
+            prompt += " Keep dialogue short. Do not invent numbers, subjects or events."
+        if self.budget:
+            prompt += (f" The line will be spoken aloud by a voice actor in a fixed time slot: write natural, "
+                       f"fluent spoken language of at most about {self.budget} characters, dropping filler but keeping the full meaning.")
         if concise:
             prompt += " Give one short subtitle line. Preserve only the spoken meaning. Never repeat or explain it."
+            if self.target == "km":
+                prompt += " Use Khmer script only for all words. Never copy Thai, Lao or Chinese characters."
+        if self.target == "km" and (terms := glossary(text)):
+            prompt += " Prefer these translations for source terms in the current cue: " + json.dumps(terms, ensure_ascii=False)
         limit = min(384, max(40, len(text) * 6))
         if concise:
             limit = min(160, max(28, len(text) * 4))
@@ -246,25 +292,43 @@ class OllamaTranslator(Translator):
                                   "next_cues": [line[:200] for line in after]}, ensure_ascii=False)
         response = ollama_request("/api/chat", {
             "model": self.model, "stream": False, "think": False,
-            "options": {"temperature": 0.1, "repeat_penalty": 1.2, "num_predict": limit},
+            "options": {"temperature": 0.1, "repeat_penalty": 1.05, "num_predict": limit},
             "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": content}],
         })
+        if response.get("done_reason") == "length":
+            self.log("Review needed: local model reached the token limit.")
         return unicodedata.normalize("NFC", strip_thinking(response["message"]["content"]))
 
     def translate(self, text, maximum=3500):
-        first = super().translate(text, maximum)
-        warnings = subtitle_warnings(text, first, self.target)
-        if not warnings:
-            return first
+        return self.repair_translation(text, super().translate(text, maximum))
+
+    def repair_translation(self, text, best):
+        warnings = subtitle_warnings(text, best, self.target)
+        for _ in range(2):
+            if not warnings:
+                break
+            self.checkpoint()
+            try:
+                candidate = self.request_subtitle(text, concise=True)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                continue
+            if candidate:
+                candidate_warnings = subtitle_warnings(text, candidate, self.target)
+                if len(candidate_warnings) < len(warnings):
+                    best, warnings = candidate, candidate_warnings
         self.checkpoint()
-        try:
-            revised = self.request_subtitle(text, concise=True)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return first
-        self.checkpoint()
-        if revised and len(subtitle_warnings(text, revised, self.target)) < len(warnings):
-            return revised
-        return first
+        return best
+
+    def shorten_narration(self, text, max_characters):
+        response = ollama_request("/api/chat", {
+            "model": self.model, "stream": False, "think": False,
+            "options": {"temperature": 0.1, "num_predict": 160},
+            "messages": [
+                {"role": "system", "content": f"Shorten the following {language_name(self.target)} dialogue to at most {max_characters} Unicode characters. Preserve its core meaning. Use only the target language. Return only spoken text."},
+                {"role": "user", "content": text},
+            ],
+        })
+        return strip_thinking(response["message"]["content"])
 
 
 def create_translator(settings, checkpoint, log):

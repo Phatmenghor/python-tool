@@ -22,7 +22,7 @@ def test_desktop_docker_worker_maps_exports_back_to_host(tmp_path):
     assert request["filename"] == "clip.srt"
     assert f"{source.parent.resolve()}:/desktop/input:ro" in popen.call_args.args[0]
     assert [call.args for call in worker.progress.emit.call_args_list] == [
-        ("Preparing Docker", 1), ("Rendering Video", 80),
+        ("Preparing Docker", 0), ("Rendering Video", 80),
     ]
     result, = worker.succeeded.emit.call_args.args
     assert result.files == (base.parent.resolve() / "clip.km.srt",)

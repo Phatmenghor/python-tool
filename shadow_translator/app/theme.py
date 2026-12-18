@@ -3,7 +3,6 @@ from PySide6.QtWidgets import QLabel, QPushButton
 QSS = """
 QWidget {
     background: #121417; color: #eef1f6; font-size: 13px;
-    font-family: "Inter", "Segoe UI", "SF Pro Display", "Noto Sans Khmer", "Kantumruy Pro", sans-serif;
 }
 QLabel { background: transparent; }
 QLabel#brand { color: #ddd3ff; font-size: 28px; font-weight: 730; }

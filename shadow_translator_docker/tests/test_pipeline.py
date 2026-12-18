@@ -62,7 +62,7 @@ def test_video_exports_and_subtitle_rerender_skip_engines(tmp_path):
         "clip.zh.srt", "clip.km.srt", "clip.zh-km.srt", "clip.hard-km.mp4", "clip.soft-km.mp4",
     }
     commands = [call.args[0] for call in worker.ffmpeg.run.call_args_list]
-    assert any("subtitles=" in arg for arg in commands[0])
+    assert any("shaping=complex" in arg for arg in commands[0])
     assert "libx264" in commands[0] and "mov_text" in commands[1]
 
 
@@ -99,8 +99,9 @@ def test_khmer_video_has_one_mp4_with_burned_text_and_dubbed_audio(tmp_path):
     assert voice.call_args.args[2] == "km-KH-PisethNeural"
     assert [path.name for path in result.files] == ["movie.hard-km.mp4"]
     command = worker.ffmpeg.run.call_args.args[0]
-    assert "1:a:0" in command and "0:a:0?" not in command
-    assert any("subtitles=" in part for part in command)
+    assert "[mix]" in command and "0:a:0?" not in command  # original is kept, ducked under the voice
+    assert command[command.index("-b:a") + 1] == "96k"
+    assert any("shaping=complex" in part for part in command)
     assert "Noto Sans Khmer,68" in font_styles[0]
     assert "សួស្តី" in font_styles[0]
 
@@ -198,3 +199,75 @@ def test_speech_clip_falls_back_to_alternate_voice_then_offline_khmer_tts(tmp_pa
     assert any("falling back to km-KH-PisethNeural" in m for m in logs)
     assert any("falling back to offline" in m for m in logs)
     assert offline.call_count == 1
+
+
+def test_repairs_only_flagged_cues_in_resumed_translations(tmp_path):
+    from app.translator_engine import OllamaTranslator
+
+    source = tmp_path / "clip.srt"
+    source.write_text("1\n00:00:00,000 --> 00:00:01,000\n你好\n\n2\n00:00:01,000 --> 00:00:02,000\n再见\n", encoding="utf-8")
+    settings = Settings(hard=False, llm_model="qwen3:8b")
+    base = tmp_path / "clip"
+    initial = Mock()
+    initial.translate.side_effect = ["សួស្តី Thai ไทย", "លាហើយ"]
+    with patch("app.media_pipeline.create_translator", return_value=initial):
+        pipeline(settings, Mock(), []).run(source, base)
+    translator = OllamaTranslator("qwen3:8b")
+    with patch("app.media_pipeline.create_translator", return_value=translator), patch.object(
+        translator, "request_subtitle", return_value="សួស្តី"
+    ) as repair:
+        result = pipeline(settings, Mock(), []).run(source, base)
+    repair.assert_called_once_with("你好", concise=True)
+    assert [cue.khmer for cue in load_project(result.review, source)] == ["សួស្តី", "លាហើយ"]
+
+
+def test_narration_refits_long_speech_and_keeps_cue_boundaries(tmp_path):
+    import wave
+    from app.narration import SAMPLE_RATE, build_narration
+
+    service = Mock()
+    shorten = Mock(return_value="សួស្តី")
+    durations = iter((2.0, 1.2, .95))
+
+    def decode(arguments):
+        with wave.open(arguments[-1], "wb") as clip:
+            clip.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+            clip.writeframes(b"\x10\x00" * round(SAMPLE_RATE * next(durations)))
+
+    service.run.side_effect = decode
+    with patch("app.narration.speech_clip", return_value=tmp_path / "speech.mp3"):
+        track = build_narration([Cue(0, 1000, "你好", "សួស្តីអ្នកទាំងអស់គ្នា")], MediaInfo(1, True, True),
+                                "km-KH-SreymomNeural", tmp_path, service, Control(), Mock(), shorten=shorten, master=False)
+    shorten.assert_called_once()
+    speed = next(arg for arg in service.run.call_args.args[0] if arg.startswith("atempo="))
+    assert 1.0 < float(speed.split("=")[1]) <= 1.3
+    with wave.open(str(track), "rb") as audio:
+        assert audio.getnframes() == SAMPLE_RATE  # never longer than the media
+
+
+def test_media_reports_real_output_time_and_only_finishes_on_success():
+    worker = pipeline(Settings(), Mock(), [])
+    events = []
+    worker.activity = lambda *event: events.append(event)
+
+    def encode(args, **kwargs):
+        kwargs["on_progress"](0.25)
+        kwargs["on_progress"](1)
+        assert all(done < total for _, done, total in events)
+
+    worker.ffmpeg.run.side_effect = encode
+    label = "Rendering output 1 of 1"
+    with patch("app.media_pipeline.time.monotonic", side_effect=[0, 1, 2, 3]):
+        worker.run_media([], 120, "Rendering Video", label)
+    assert events == [(label, 0, 120), (label, 30, 120), (label, 119, 120), (label, 120, 120)]
+    assert worker.percent == 99
+
+
+def test_voice_counters_do_not_drop_fast_cached_cues():
+    worker = pipeline(Settings(), Mock(), [])
+    events = []
+    worker.activity = lambda *event: events.append(event)
+    with patch("app.media_pipeline.time.monotonic", return_value=1):
+        for number in range(116):
+            worker.report_work("Generating translated narration", number, 115)
+    assert [done for _, done, _ in events] == list(range(116))
